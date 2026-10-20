@@ -2491,7 +2491,7 @@ result = "Regenerated 29 methods, 211 names and the original bindings for slots 
 id = "diagnostics"
 status = "implemented"
 components = []
-paths = ["tools/sheng-desk/*", "scripts/decode-*", "scripts/check-*", "scripts/probe-*", "scripts/audit-*", "scripts/read-*", "scripts/sheng-latency-report.py", "scripts/sheng-springboard-profile.py", "scripts/prepare-*", "scripts/data/**", "scripts/build-boot-progress.py", "package/tests/**", "package/*Tests*", "package/*Diag*", "package/*Diagnostic*", "package/*Export.h", "package/FairPlayIdentity.*", "package/*Probe*", "package/Boot*", "package/linux-log/**", "unixnu.lock", "scripts/build-linux-charge.py", "scripts/prepare-linux-charge-reader.py", "scripts/patch-xnu-entry-probe.py", "scripts/xnu-panic-screen.c", "package/linux-ref/**"]
+paths = ["scripts/analyze-sheng-frame-timing.py", "tools/sheng-desk/*", "scripts/decode-*", "scripts/check-*", "scripts/probe-*", "scripts/audit-*", "scripts/read-*", "scripts/sheng-latency-report.py", "scripts/sheng-springboard-profile.py", "scripts/prepare-*", "scripts/data/**", "scripts/build-boot-progress.py", "package/tests/**", "package/*Tests*", "package/*Diag*", "package/*Diagnostic*", "package/*Export.h", "package/FairPlayIdentity.*", "package/*Probe*", "package/Boot*", "package/linux-log/**", "unixnu.lock", "scripts/build-linux-charge.py", "scripts/prepare-linux-charge-reader.py", "scripts/patch-xnu-entry-probe.py", "scripts/xnu-panic-screen.c", "package/linux-ref/**"]
 inputs = ["Serial or framebuffer diagnostics, panic region, boot checkpoints and a recovery path."]
 configuration = ["boot-progress=2 enables checkpoints; source and image revisions accompany every log.", "On the iPadOS 27 native source path, log=1 plus boot-ui-trace=1 starts a separate process-capture worker. boot-ui-focus3=chronod adds the display-query client to backboardd and SpringBoard on iOS, and WindowServer and Finder on macOS. Arm64e return-address PAC is stripped for diagnostic stacks."]
 procedure = ["Run the existing check for the changed area and keep its command, output and input revision.", "Record the last completed checkpoint and the first failing operation; link the captured output."]
@@ -2499,6 +2499,11 @@ findings = ["The export fixture supplies process name and UID callbacks for the 
 completion = ["Each claimed milestone has a reproducible command, a matching source/image revision and an accessible result."]
 limits = ["Source references in this record describe implemented behavior. Host and device status require their respective evidence entries."]
 next_action = ["Add captured host or device evidence when repeating a checkpoint on a known image."]
+
+[[area.evidence]]
+kind = "source"
+reference = "scripts/check-sheng-frame-timing.py"
+result = "Board PR 1 normalizes Windows line endings before parsing offline K, W and E records. The fixture covers LF, CRLF, mixed input, callback updates and a missing final newline. These are parser results only."
 
 [[area.evidence]]
 kind = "host"
