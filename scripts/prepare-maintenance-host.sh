@@ -19,9 +19,27 @@ fetch() {
 if [[ "$(uname -m)" == x86_64 ]]; then
   # Intel runners ship LLVM 20, Rust, cmake, pkgconf, ninja, OpenSSL and zstd.
   # Installing current unversioned LLVM would rebuild the host toolchain.
-  brew install --force-bottle dtc bison unifdef lld@20
+  brew install --force-bottle dtc bison unifdef
   llvm="$(brew --prefix llvm@20)"
-  lld="$(brew --prefix lld@20)"
+  # Installing Homebrew lld@20 on Intel tries to rebuild CMake from source.
+  # The standalone Rust 1.90 distribution includes the matching LLD 20.1.8.
+  # Only use its linker. NativeMetal still selects its own rustc channel.
+  fetch https://static.rust-lang.org/dist/2025-09-18/rustc-1.90.0-x86_64-apple-darwin.tar.xz \
+    594687a61b671445ea9fff0e6b6c6eef81cba30b005d22710217b4da8d2d2ecc "$root/rustc.tar.xz"
+  lld="$root/lld20"
+  mkdir -p "$lld/bin"
+  tar -xOf "$root/rustc.tar.xz" \
+    rustc-1.90.0-x86_64-apple-darwin/rustc/lib/rustlib/x86_64-apple-darwin/bin/rust-lld > "$lld/rust-lld"
+  chmod +x "$lld/rust-lld"
+  for name in lld-link ld.lld ld64.lld; do
+    case "$name" in
+      lld-link) flavor=link ;;
+      ld.lld) flavor=gnu ;;
+      ld64.lld) flavor=darwin ;;
+    esac
+    printf '#!/bin/sh\nexec "%s" -flavor %s "$@"\n' "$lld/rust-lld" "$flavor" > "$lld/bin/$name"
+    chmod +x "$lld/bin/$name"
+  done
   [[ -x "$llvm/bin/clang" && -x "$llvm/bin/llvm-objcopy" ]]
   # Pinned core GPU and board Wi-Fi recipes query this unversioned path.
   default_llvm="$(brew --prefix llvm)"
