@@ -848,8 +848,10 @@ bool waitUp(uint32_t ms) {
 bool dspReady() {
     uint8_t b[GPR_MAX_PACKET];
     for (unsigned query = 0; query < 100; ++query) {
-        const GprPacket q = {.dst_domain = GPR_DOMAIN_ADSP, .src_domain = GPR_DOMAIN_APPS, .src_port = kPort, .dst_port = GPR_PORT_APM,
-                             .token = nextToken(), .opcode = GPR_OP_APM_GET_SPF_STATE};
+        GprPacket q{};
+        q.dst_domain = GPR_DOMAIN_ADSP; q.src_domain = GPR_DOMAIN_APPS;
+        q.src_port = kPort; q.dst_port = GPR_PORT_APM;
+        q.token = nextToken(); q.opcode = GPR_OP_APM_GET_SPF_STATE;
         const uint32_t length = gpr_encode(b, sizeof b, &q, nullptr, 0);
         GprCommand expected;
         if (gpr_command_init(&expected, b, length, GPR_OP_APM_SPF_STATE) == GprOk && send(b, length)) {

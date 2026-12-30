@@ -3,6 +3,7 @@
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -28,7 +29,8 @@ with tempfile.TemporaryDirectory(prefix='sheng-audio-clients-') as tmp:
         'IOReturn clientClose() override',
         'IOReturn externalMethod(uint32_t selector,')))
     exe = out / 'audio-client-host'
-    subprocess.run(['xcrun', 'clang++', '-std=c++17', '-O1', '-g', '-Wall', '-Wextra',
+    compiler = ['xcrun', 'clang++'] if sys.platform == 'darwin' else ['clang++', '-pthread']
+    subprocess.run([*compiler, '-std=c++17', '-O1', '-g', '-Wall', '-Wextra',
                     '-Werror', '-Wno-unused-parameter', '-fsanitize=address,undefined',
                     '-I', str(ROOT / 'package'), '-I', str(out),
                     str(ROOT / 'package/tests/audio_client_host.cpp'), '-o', str(exe)], check=True)

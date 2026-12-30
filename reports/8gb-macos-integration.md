@@ -33,6 +33,12 @@ The board invalidates delayed Wi-Fi tickets on disconnect, abort, clear and radi
 
 The pager fixture uses the pinned XNU source with the device patches in series order. On a Linux host with shim Mach types, five of eleven 4 KiB cases failed on the base and all passed after #327. The active 16 KiB installation still requires separate validation.
 
+## Host compatibility and tablet access
+
+The GPR ready query uses explicit zero initialization without changing its wire fields. The audio client, command and effect tests pass under Clang 21 on Linux. The HAL case still needs macOS. Compare the original board configuration and this branch with `python3 scripts/check-aks-diag-export-host.py --upstream-board PATH`. No key service driver change is made by this test.
+
+[Sheng Desk](../tools/sheng-desk/README.md) is a separate foreground tool for tablet use. It provides a system keyboard shortcut, a 20-minute idle wake option and selected board status fields. This desktop approach avoids requiring a login-window agent or a new kernel HID path. It is optional and is never installed by the boot image.
+
 ## Validation
 
 Run the board host checks with Clang and ASan/UBSan. The Bluetooth shared test uses --tree pointing to the resolved macOS tree. The event test accepts --source for the pinned XNU kern_event.c. The firmware reader supports --vfs-only when the on-disk blobs have not been staged. The keyboard controller command check requires separately extracted firmware.

@@ -4,18 +4,25 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 
 DEVICE = Path(__file__).resolve().parents[1]
 results = []
 with tempfile.TemporaryDirectory(prefix='sheng-audio-host-') as tmp:
     for name in ('audio_enhancement', 'audio_hal'):
-        command = ['xcrun', 'clang', '-std=c11', '-O1', '-g', '-Wall', '-Wextra', '-Werror',
+        if sys.platform != 'darwin' and name == 'audio_hal':
+            results.append(dict(name=name, skipped='requires macOS CoreFoundation and IOKit'))
+            continue
+        compiler = ['xcrun', 'clang'] if sys.platform == 'darwin' else ['clang']
+        command = [*compiler, '-std=c11', '-O1', '-g', '-Wall', '-Wextra', '-Werror',
                    '-fsanitize=address,undefined', '-I', str(DEVICE / 'package'),
                    str(DEVICE / 'package/tests' / (name + '_host.c')),
                    '-o', str(Path(tmp) / name)]
         if name == 'audio_hal':
             command += ['-framework', 'CoreFoundation', '-framework', 'IOKit']
+        elif sys.platform != 'darwin':
+            command += ['-lm']
         subprocess.run(command, check=True)
         result = subprocess.run([str(Path(tmp) / name)], capture_output=True, text=True)
         results.append(dict(name=name, exit=result.returncode, stdout=result.stdout, stderr=result.stderr))

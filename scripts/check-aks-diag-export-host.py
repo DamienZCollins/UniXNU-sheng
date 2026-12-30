@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Host ASan/UBSan verification for AksDiagExport.h, KeyStoreProbe telemetry/policy, and board.toml aks-sls."""
+"""Check the telemetry bounds and exact boot policy of the maintenance profile."""
+import argparse
 import subprocess
 import tempfile
 import tomllib
@@ -9,17 +10,29 @@ ROOT = Path(__file__).resolve().parents[1]
 PACKAGE = ROOT / 'package'
 
 
-def main() -> None:
-    # Verify A1 invariant in board.toml: device-level aks-sls=3 stays intact on both base and macOS 27.3 override,
-    # and kernel_args remains within the 1000-byte bootloader limit.
-    board = tomllib.loads((ROOT / 'board.toml').read_text())
+def verify_profile(path: Path, *, upstream: bool) -> None:
+    board = tomllib.loads(path.read_text())
     base_tokens = board['payload']['kernel_args']
     macos_tokens = board['os_overrides']['macos-27.3-26C5035r']['payload']['kernel_args']
     macos_joined = ' '.join(macos_tokens)
-    assert 'aks=1' in base_tokens and 'aks-sls=3' in base_tokens, base_tokens
-    assert 'aks=1' in macos_tokens and 'aks-sls=3' in macos_tokens, macos_tokens
-    assert 'acm_fastsim' not in macos_joined, macos_joined
+    def aks_flags(tokens):
+        return sorted(t for t in ' '.join(tokens).split() if t.partition('=')[0] == 'aks' or t.startswith('aks-'))
+    assert aks_flags(base_tokens) == sorted(['aks=1', 'aks-sls=3']), 'unexpected base profile'
+    expected = ['aks=1', 'aks-data-identity=1']
+    expected += ['aks-sls=3', 'aks-keybag=1'] if upstream else ['aks-keybag=0']
+    assert aks_flags(macos_tokens) == sorted(expected), 'unexpected macOS AKS profile'
+    assert not any(t.partition('=')[0] in ('data-reset', 'passcode-reset', 'acm_fastsim')
+                   for t in macos_joined.split()), 'unexpected maintenance flag'
     assert len(macos_joined.encode('utf-8')) <= 1000, len(macos_joined.encode('utf-8'))
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--upstream-board', type=Path, help='Also verify the unmodified v1.0.2 board.toml')
+    args = parser.parse_args()
+    verify_profile(ROOT / 'board.toml', upstream=False)
+    if args.upstream_board:
+        verify_profile(args.upstream_board, upstream=True)
 
     with tempfile.TemporaryDirectory(prefix='sheng-aks-diag-') as tmp_s:
         tmp = Path(tmp_s)
@@ -400,7 +413,7 @@ int main() {{
             )
             subprocess.run([str(ov_bin)], check=True, timeout=15)
 
-    print('PASS: AksDiagExport.h formatting/truncation bounds, KeyStoreProbe telemetry/ring/boot-arg policy, and board.toml aks-sls invariants')
+    print('PASS: AksDiagExport bounds, KeyStoreProbe telemetry and exact board profiles')
 
 
 if __name__ == '__main__':
