@@ -19,8 +19,9 @@ fetch() {
 if [[ "$(uname -m)" == x86_64 ]]; then
   # Intel runners ship LLVM 20, Rust, cmake, pkgconf, ninja, OpenSSL and zstd.
   # Installing current unversioned LLVM would rebuild the host toolchain.
-  brew install --force-bottle dtc bison unifdef
+  brew install --force-bottle dtc bison unifdef lld@20
   llvm="$(brew --prefix llvm@20)"
+  lld="$(brew --prefix lld@20)"
   [[ -x "$llvm/bin/clang" && -x "$llvm/bin/llvm-objcopy" ]]
   # Pinned core GPU and board Wi-Fi recipes query this unversioned path.
   default_llvm="$(brew --prefix llvm)"
@@ -42,6 +43,7 @@ if [[ "$(uname -m)" == x86_64 ]]; then
 else
   brew install dtc llvm lld cmake mtools ninja bison pkgconf rustup blacktop/tap/ipsw unifdef zstd openssl@3 glslang
   llvm="$(brew --prefix llvm)"
+  lld="$(brew --prefix lld)"
 fi
 export PATH="$(brew --prefix bison)/bin:$PATH"
 channel=stable
@@ -57,21 +59,25 @@ done
 for name in llvm-nm llvm-objcopy llvm-as llvm-objdump; do
   ln -s "$llvm/bin/$name" "$bin/$name"
 done
-if [[ "$(uname -m)" == x86_64 ]]; then
-  # rust-lld ships with the official host Rust distribution. Exercise the COFF
-  # frontend with a real AArch64 EFI link before starting the kernel build.
-  rust_lld="$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | awk '/^host:/ {print $2}')/bin/rust-lld"
-  [[ -x "$rust_lld" ]]
-  printf '#!/bin/sh\nexec "%s" -flavor link "$@"\n' "$rust_lld" > "$root/efi/lld-link"
-  chmod +x "$root/efi/lld-link"
-else
-  ln -s "$(brew --prefix lld)/bin/lld-link" "$root/efi/lld-link"
-fi
+# Use the compiler's matching linkers for both COFF and ELF targets.
+for name in lld-link ld.lld ld64.lld; do
+  [[ -x "$lld/bin/$name" ]] || { echo "LLD missing $name"; exit 1; }
+  ln -s "$lld/bin/$name" "$bin/$name"
+done
+ln -s "$lld/bin/lld-link" "$root/efi/lld-link"
+# Run the companion's real tool version check before fetching kernel sources.
+python3 - "$root/efi" <<'PY'
+import runpy, sys
+tools = runpy.run_path('UniXNU/scripts/unixnu/util.py')
+tools['validate_clang_bin'](sys.argv[1])
+PY
+"$root/efi/clang" --version | sed -n '1p'
+"$root/efi/lld-link" --version
 printf '%s\n' 'int efi_main(void) { return 0; }' |
   "$root/efi/clang" --target=aarch64-pc-windows-msvc -ffreestanding -x c -c -o "$root/test.obj" -
 "$root/efi/lld-link" /machine:arm64 /subsystem:efi_application /nodefaultlib /entry:efi_main \
   "/out:$root/test.efi" "$root/test.obj"
-file "$root/test.efi" | tee "$root/efi-id"
+"$llvm/bin/llvm-objdump" --file-headers "$root/test.efi" | tee "$root/efi-id"
 grep -Eiq 'aarch64|arm64' "$root/efi-id"
 for tool in clang xcodebuild make git ninja cmake dtc fdtget fdtput aea compression_tool \
             mformat mcopy ipsw unifdef zstd glslangValidator llvm-nm llvm-objcopy; do

@@ -15,7 +15,7 @@ exe="$app/Contents/MacOS/ShengDesk"
 xcrun --sdk macosx clang -arch x86_64 -arch arm64 -mmacosx-version-min=13.0 -fobjc-arc \
     -O2 -Wall -Wextra -Wno-unused-parameter -Wno-deprecated-declarations \
     -framework AppKit -framework Foundation -framework IOKit -framework Carbon main.m -o "$exe"
-lipo -verify_arch arm64 x86_64 "$exe"
+xcrun lipo "$exe" -verify_arch arm64 x86_64
 codesign --force --sign - --timestamp=none "$app"
 codesign --verify --strict "$app"
 "$exe" --self-test
