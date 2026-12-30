@@ -87,9 +87,13 @@ static int scan_error;
 using thread_call_t = void *;
 using thread_call_param_t = void *;
 static constexpr int kMillisecondScale = 1;
-static void *thread_call_allocate(void (*)(void *, void *), void *) { return reinterpret_cast<void *>(1); }
+static bool allocation_failure;
+static void *scheduled;
+static unsigned timers;
+static void *thread_call_allocate(void (*)(void *, void *), void *) { return allocation_failure ? nullptr : reinterpret_cast<void *>(1); }
 static void clock_interval_to_deadline(unsigned, int, uint64_t *value) { *value = 1; }
-static void thread_call_enter_delayed(void *, uint64_t) {}
+static void thread_call_free(void *) {}
+static void thread_call_enter1_delayed(void *, void *ticket, uint64_t) { ++timers; scheduled = ticket; }
 static int nw_wifi_bss_count_mock() { return mock_bss_count; }
 static int nw_wifi_scan_mock(const uint8_t *, size_t length) { assert(length <= 32); scan_calls++; return scan_error; }
 #define nw_wifi_bss_count nw_wifi_bss_count_mock
@@ -386,12 +390,19 @@ int main() {
         mock_bss_count = 3; mock_now_ms = 200000; gLinkUpMs = 100000; gLastPsScanMs = 175000;
         sheng_power_mode = SHENG_PM_LOW_POWER;
         const unsigned sc0 = scan_calls;
+        gCachedScan = nullptr; allocation_failure = true;
+        assert(scan(sr) == ENOMEM && scan_calls == sc0 && !gScanning);
+        allocation_failure = false;
         assert(scan(sr) == 0 && scan_calls == sc0);   // 25 s < 60 s -> throttled to cache
+        void *late = scheduled;
         sheng_power_mode = SHENG_PM_AUTO; gPowerSaveMode = 7; gScanning = 0;
         memset(&gAir, 0, sizeof gAir);
         assert(scan(sr) == 0 && scan_calls == sc0 + 1);
         on_scan_done(1);
         assert(gLastPsScanMs == 200000 && gAir.every_ms == 200000);
+        const auto completed = sent.size();
+        cached_scan_done(nullptr, late);
+        assert(sent.size() == completed); // radio finished before the cache timer
         mock_now_ms = 240000; gScanning = 0; gPowerSaveMode = 0; sheng_power_mode = SHENG_PM_LOW_POWER;
         memset(&gAir, 0, sizeof gAir);
         assert(scan(sr) == 0 && scan_calls == sc0 + 1); // 40 s < 60 s under LPM -> throttled to cache
@@ -417,7 +428,7 @@ int main() {
         assert(scan(sr) == 0 && !gScanPending.active); // cached response outstanding
         mock_now_ms += 65000;
         assert(scan(sr) == 0 && gScanning && gScanPending.active);
-        sent.clear(); cached_scan_done(nullptr, nullptr);
+        sent.clear(); cached_scan_done(nullptr, scheduled);
         assert(gScanning && gScanPending.active && sent.empty());
         on_scan_done(1); on_scan_cache_updated();
         assert(gAir.every_ms == mock_now_ms && sent.size() == 2 && !gScanning);
@@ -426,6 +437,28 @@ int main() {
         post_link_down(true, 0); sent.clear();
         on_scan_done(1); on_scan_cache_updated();
         assert(!gAir.every_ms && !gLastPsScanMs && sent.size() == 1);
+        gLinkUpMs = mock_now_ms; sent.clear();
+        const unsigned timer0 = timers;
+        assert(scan(sr) == 0 && scan(sr) == 0 && timers == timer0 + 1);
+        late = scheduled;
+        post_link_down(true, 0); sent.clear();
+        cached_scan_done(nullptr, late);
+        assert(sent.empty());
+        assert(scan(sr) == 0 && !gScanning);
+        cached_scan_done(nullptr, late); // an older response cannot consume a newer request
+        assert(sent.empty());
+        cached_scan_done(nullptr, scheduled); cached_scan_done(nullptr, scheduled);
+        assert(sent.size() == 1 && sent[0].code == kEvScanDone);
+        sent.clear();
+        assert(scan(sr) == 0 && abort_scan() == 0);
+        cached_scan_done(nullptr, scheduled); assert(sent.empty());
+        mock_now_ms += 65000; gLastPsScanMs = mock_now_ms - 5000;
+        scan_wire[16] = 4; memcpy(scan_wire + 20, "test", 4);
+        assert(scan(sr) == 0 && gScanning && !gScanPending.wildcard);
+        on_scan_done(1); on_scan_cache_updated();
+        assert(!gAir.every_ms && gLastPsScanMs == mock_now_ms - 5000 && sent.size() == 2);
+        scan_wire[16] = 33; assert(scan(sr) == EINVAL && !gScanning);
+        memset(scan_wire, 0, sizeof scan_wire);
         mock_bss_count = 0; sheng_power_mode = SHENG_PM_AUTO;
     }
     puts("PASS: wire layouts, credentials, real duplicate/switch joins, pending result, full async success/failure events, unauthorized callback rejection, idempotent power, teardown drain, power save and Apple80211 status IOCTLs");

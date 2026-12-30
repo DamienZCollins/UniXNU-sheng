@@ -86,6 +86,8 @@ extern volatile uint32_t sheng_system_sleeping __attribute__((weak_import));
 extern volatile uint32_t native_external_display_active;
 
 IOService *sheng_external_display_allocate(void);
+void sheng_ext_display_publish_dt(void) __attribute__((weak_import));
+bool sheng_ext_display_is_registered(IOService *display);
 void sheng_ext_display_stats(uint32_t out[12]);
 }
 
@@ -236,6 +238,9 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
 
     bool logicalPM;
     bool connected;
+    bool serviceRegistered_ = false;
+    bool allowServiceRegister_ = false;
+    IOOptionBits deferredRegOptions_ = 0;
     bool pendingDpuStop;
     bool transferred;
     bool kicking;
@@ -1157,6 +1162,8 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
             IOLog("sheng ext: plug %ux%u@%u modes=%u tid=%u\n",
                   activeWidth, activeHeight, vsyncHz, modeCount, activeTimingID);
             announcePowered(true);
+            __atomic_store_n(&allowServiceRegister_, true, __ATOMIC_RELEASE);
+            ensureServiceRegistered(__atomic_load_n(&deferredRegOptions_, __ATOMIC_ACQUIRE));
             native_legacy_hotplug_notify(this, 1);
             armFallbackVsync();
         } else {
@@ -1314,7 +1321,21 @@ public:
         return true;
     }
 
+    bool isServiceRegistered() const {
+        return __atomic_load_n(&serviceRegistered_, __ATOMIC_ACQUIRE);
+    }
+
+    void ensureServiceRegistered(IOOptionBits options = 0) {
+        if (__atomic_exchange_n(&serviceRegistered_, true, __ATOMIC_ACQ_REL)) return;
+        if (&sheng_ext_display_publish_dt) sheng_ext_display_publish_dt();
+        IOService::registerService(options);
+    }
+
     bool start(IOService *provider) override {
+        uint32_t alwaysReg = 0;
+        if (PE_parse_boot_argn("dp-always-reg", &alwaysReg, sizeof(alwaysReg)) && alwaysReg != 0) {
+            __atomic_store_n(&allowServiceRegister_, true, __ATOMIC_RELEASE);
+        }
         if (!IOMobileFramebufferLegacy::start(provider)) return false;
 
         pageList = static_cast<uint64_t *>(IOMallocData(kExtMaxPages * sizeof(uint64_t)));
@@ -1361,7 +1382,8 @@ public:
     }
 
     void registerService(IOOptionBits options = 0) override {
-        IOService::registerService(options);
+        __atomic_store_n(&deferredRegOptions_, options, __ATOMIC_RELEASE);
+        if (__atomic_load_n(&allowServiceRegister_, __ATOMIC_ACQUIRE)) ensureServiceRegistered(options);
     }
 
     bool isMainDisplay() override { return false; }
@@ -1716,6 +1738,10 @@ OSDefineMetaClassAndStructors(ShengExternalDisplay, IOMobileFramebufferLegacy)
 extern "C" {
 IOService *sheng_external_display_allocate(void) {
     return new ShengExternalDisplay;
+}
+bool sheng_ext_display_is_registered(IOService *display) {
+    // The caller owns this reference throughout start and the registry handoff.
+    return display && static_cast<ShengExternalDisplay *>(display)->isServiceRegistered();
 }
 void sheng_ext_display_stats(uint32_t out[12]) {
     if (!out) return;

@@ -226,7 +226,14 @@ void post_link(bool up) {
 #endif
 }
 
+// The delayed callback may already be running when another scan takes over.
+// Match the ticket as well as the pending state so an old timer cannot finish a new request.
+uintptr_t gCachedTicket, gCachedSequence;
+void invalidate_cached_scan() {
+  __atomic_store_n(&gCachedTicket, static_cast<uintptr_t>(0), __ATOMIC_RELEASE);
+}
 void post_link_down(bool involuntary, int reason) {
+  invalidate_cached_scan();
   post_link(false);
   memset(&gAir, 0, sizeof gAir);
   __atomic_store_n(&gLastPsScanMs, 0ull, __ATOMIC_RELEASE);
@@ -288,6 +295,7 @@ void visible_status(nw_wifi_status &st) {
 
 // ---- what the module tells us ----
 void on_scan_done(int success) {
+  invalidate_cached_scan();
   const uint64_t now = continuous_ms();
   const bool active = __atomic_exchange_n(&gScanPending.active, 0u, __ATOMIC_ACQ_REL) != 0u;
   gScanPending.success = false;
@@ -307,10 +315,34 @@ void on_scan_cache_updated() {
 }
 // A scan answered from the cache finishes after the time a short scan takes: answered at once, the daemon asks again straight away.
 thread_call_t gCachedScan;
-void cached_scan_done(thread_call_param_t, thread_call_param_t) {
+void cached_scan_done(thread_call_param_t, thread_call_param_t param) {
+  uintptr_t ticket = reinterpret_cast<uintptr_t>(param);
+  if (!ticket || !__atomic_compare_exchange_n(&gCachedTicket, &ticket, static_cast<uintptr_t>(0),
+                                               false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
   // A later radio scan owns the completion event. A delayed cache response must not finish it.
   if (!gPower || __atomic_load_n(&gScanning, __ATOMIC_ACQUIRE)) return;
   gScanCursor = 0; post_event(kEvScanDone, nullptr, 0);
+}
+int schedule_cached_scan() {
+  thread_call_t call = __atomic_load_n(&gCachedScan, __ATOMIC_ACQUIRE);
+  if (!call) {
+    thread_call_t fresh = thread_call_allocate(cached_scan_done, nullptr);
+    if (!fresh) return ENOMEM;
+    if (__atomic_compare_exchange_n(&gCachedScan, &call, fresh, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+      call = fresh;
+    else
+      thread_call_free(fresh);
+  }
+  if (__atomic_load_n(&gScanning, __ATOMIC_ACQUIRE)) return 0;
+  uintptr_t ticket;
+  do { ticket = __atomic_add_fetch(&gCachedSequence, static_cast<uintptr_t>(1), __ATOMIC_RELAXED); } while (!ticket);
+  uintptr_t empty = 0;
+  if (__atomic_compare_exchange_n(&gCachedTicket, &empty, ticket, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+    uint64_t at;
+    clock_interval_to_deadline(2000, kMillisecondScale, &at);
+    thread_call_enter1_delayed(call, reinterpret_cast<thread_call_param_t>(ticket), at);
+  }
+  return 0;
 }
 void on_connect_done(int result) {
   if (!gPower || gLinkSuppressed) {
@@ -763,6 +795,7 @@ int apple80211(bool set, apple80211req &rq) {
         const uint32_t copied = SHENG_WIFI_SCAN_ONE_CHANNELS + SHENG_WIFI_SCAN_CHANNELS_READ * SHENG_WIFI_SCAN_CHANNEL_ENTRY;
         if (copy_in(rq, out.raw, copied)) return EFAULT;
         memcpy(&ssidLength, out.raw + 16, 4); ssid = out.raw + 20; memcpy(&scanType, out.raw + 0x34, 4);
+        if (ssidLength > 32 || (ssidLength && rq.req_len < 20 + ssidLength)) return EINVAL;
         frequencies = sheng_wifi_scan_frequencies(out.raw, rq.req_len < copied ? rq.req_len : copied, SHENG_WIFI_SCAN_ONE_CHANNEL_COUNT,
                                                   SHENG_WIFI_SCAN_ONE_CHANNELS, mhz);
       } else {
@@ -793,11 +826,13 @@ int apple80211(bool set, apple80211req &rq) {
       const bool psThrottle = link == ShengWifiLinkUp && nw_wifi_bss_count() > 0 &&
                               (psMode == 1u || psMode == 2u || sheng_power_read_mode() == SHENG_PM_LOW_POWER) &&
                               lastPsScan != 0u && now >= lastPsScan && now - lastPsScan < 60000u;
-      if (psThrottle || !sheng_wifi_scan_on_air(&gAir, link, now - gLinkUpMs, nw_wifi_bss_count() > 0, mhz, frequencies, now)) {
-        if (!gCachedScan) gCachedScan = thread_call_allocate(cached_scan_done, nullptr);
-        if (!gCachedScan) return ENOMEM;
+      // A wildcard cache cannot answer a directed search for a hidden SSID. Still protect the join and DHCP window.
+      const bool directed = ssid && ssidLength && link == ShengWifiLinkUp && now - gLinkUpMs >= SHENG_WIFI_LINK_SETTLE_MS;
+      if (!directed && (psThrottle || !sheng_wifi_scan_on_air(&gAir, link, now - gLinkUpMs, nw_wifi_bss_count() > 0, mhz, frequencies, now))) {
+        const int error = schedule_cached_scan();
+        if (error) return error;
         static unsigned answered; if (++answered <= 8 || answered % 64 == 0) log(6, "wifi-net: scan %u while joined: answered from the cache", answered);
-        gScanCursor = 0; gResultsShown = 24; uint64_t at; clock_interval_to_deadline(2000, kMillisecondScale, &at); thread_call_enter_delayed(gCachedScan, at); return 0; }
+        gScanCursor = 0; gResultsShown = 24; return 0; }
       // (a request that meets a scan under way is merged into it by the module, and its own channels may not be visited)
       const bool merged = __atomic_exchange_n(&gScanning, 1u, __ATOMIC_ACQ_REL) != 0;
       gScanCursor = 0; gResultsShown = link == ShengWifiLinkNone ? 0 : 24;
@@ -877,9 +912,10 @@ int apple80211(bool set, apple80211req &rq) {
       log(6, "wifi-net: powersave set %u (pm=%u)", mode, sheng_power_read_mode());
       return 0;
     }
-    case kScanCacheClear: memset(&gAir, 0, sizeof gAir); __atomic_store_n(&gLastPsScanMs, 0ull, __ATOMIC_RELEASE); return 0;
+    case kScanCacheClear: invalidate_cached_scan(); memset(&gAir, 0, sizeof gAir); __atomic_store_n(&gLastPsScanMs, 0ull, __ATOMIC_RELEASE); return 0;
     case kLocale: case kCountryCode: case kAuthType: case kCipherKey: return 0;
     case kAbortScan:
+      invalidate_cached_scan();
       __atomic_store_n(&gScanPending.active, 0u, __ATOMIC_RELEASE);
       gScanPending.success = false;
       return 0;   // accepted; a running scan still runs to its end (seconds) and reports it
