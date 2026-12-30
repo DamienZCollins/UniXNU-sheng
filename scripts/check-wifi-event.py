@@ -1,14 +1,18 @@
 #!/usr/bin/env python3
 """Exercise the patched XNU event allocation/copy path with explicit mbuf mocks."""
 from pathlib import Path
-import hashlib,json,subprocess,tempfile
+import argparse,hashlib,json,subprocess,tempfile
 root=Path(__file__).resolve().parents[1]
 source=root/'../UniXNU/out/sheng/ipados-27.0.1-24A446/sheng_ipados27/tree/.cache/xnu-work/bsd/kern/kern_event.c'
+parser=argparse.ArgumentParser(description=__doc__)
+parser.add_argument('--source',type=Path,default=source,help='Path to the selected XNU bsd/kern/kern_event.c')
+source=parser.parse_args().source
 s=source.read_text()
 if 'iPadOS 27 association events carry' not in s:
     with tempfile.TemporaryDirectory() as temporary:
         staged=Path(temporary)/'bsd/kern/kern_event.c';staged.parent.mkdir(parents=True);staged.write_text(s)
-        subprocess.run(['patch','-p1','-d',temporary],input=(root/'patches/xnu-12377/sheng-wifi-association-event.patch').read_text(),text=True,capture_output=True,check=True)
+        patch_file=root.parent/'UniXNU/patches/xnu-12377/native-wifi-association-event.patch'
+        subprocess.run(['patch','-p1','-d',temporary],input=patch_file.read_text(),text=True,capture_output=True,check=True)
         s=staged.read_text()
 body=s.split('\tu_int32_t maximum =',1)[1].split('\n\tlck_rw_lock_shared(&kev_rwlock);',1)[0]
 out=root/'build/wifi-event';out.mkdir(exist_ok=True)

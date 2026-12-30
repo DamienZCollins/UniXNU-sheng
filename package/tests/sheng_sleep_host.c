@@ -101,6 +101,13 @@ static void power_idle_sleeps(void)
 
 static void wake_press_and_release_swallowed(void)
 {
+    CHECK(sheng_sleep_display_wake_press(1, 0, 0, 1, 0, 0));
+    CHECK(sheng_sleep_display_wake_press(1, 0, 0, 0, 1, 0));
+    CHECK(!sheng_sleep_display_wake_press(1, 0, 0, 0, 1, 1));
+    CHECK(!sheng_sleep_display_wake_press(1, 0, 0, 0, 0, 0));
+    CHECK(!sheng_sleep_display_wake_press(1, 1, 0, 1, 1, 0));
+    CHECK(!sheng_sleep_display_wake_press(1, 0, 1, 1, 1, 0));
+    CHECK(!sheng_sleep_display_wake_press(0, 1, 0, 1, 1, 0));
     int pending = 1;
     CHECK(sheng_sleep_swallow(&pending, 1) == 0);
     CHECK(pending == 1);

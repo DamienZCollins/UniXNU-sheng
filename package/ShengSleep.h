@@ -68,6 +68,12 @@ static inline int sheng_sleep_power_wakes(uint8_t rt_sts, uint32_t latched)
     return ((rt_sts | latched) & SHENG_SLEEP_POWER_BIT) != 0;
 }
 
+// A compositor submission can clear panel_off while BL_EN is still gated. Only consume the leading edge.
+static inline int sheng_sleep_display_wake_press(int down, int was_down, int pending, int panel_off, int gate_enabled, uint32_t enabled_mask)
+{
+    return down && !was_down && !pending && (panel_off || (gate_enabled && !enabled_mask));
+}
+
 // The power state the buttons thread reports. While *pending (the press woke the system), the press and its release are dropped; the
 // first look at a released key ends it.
 static inline int sheng_sleep_swallow(int *pending, int pressed)

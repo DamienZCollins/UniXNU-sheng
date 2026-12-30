@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Host ASan/UBSan and wiring checks for ShengDp (USB-C DisplayPort Alt-Mode)."""
+import re
 import subprocess
 import sys
 import tempfile
@@ -198,11 +199,42 @@ for marker in ('ShengExternalDisplay.cpp', '__ZTV20ShengExternalDisplay', '__GLO
     if marker not in bld_src:
         raise SystemExit(f'FAIL: build-gop-legacy-display-27.py missing {marker!r}')
 
-ufs_path = ROOT / 'drivers/ShengUfs/NativeUfs.cpp'
-if ufs_path.is_file():
-    ufs_src = ufs_path.read_text()
-    if 'kDpuSlots = 8' not in ufs_src:
-        raise SystemExit('FAIL: ShengUfs NativeUfs.cpp missing kDpuSlots = 8')
+# Compile the display's declarations against the actual UFS window when available.
+# Standalone device checks still validate the external allocation without submodules.
+slot_check = '#include <stdint.h>\n#include <stddef.h>\n'
+for name in ('kExtSmmuSlotBase', 'kExtDirectSlots', 'kExtScratchSlot', 'kExtMaxPages'):
+    declaration = re.search(rf'^constexpr unsigned {name}\s*=\s*[^;]+;', ext_src, re.M)
+    if not declaration:
+        raise SystemExit(f'FAIL: missing external display constant {name}')
+    slot_check += declaration.group() + '\n'
+slot_check += '''
+static_assert(kExtSmmuSlotBase == 4 && kExtDirectSlots == 3);
+static_assert(kExtScratchSlot == kExtSmmuSlotBase + kExtDirectSlots);
+static_assert(kExtMaxPages == 8192);
+'''
+ufs = ROOT / 'drivers/ShengUfs'
+includes = ['-I', str(ufs)]
+if (ufs / 'NativeUfs.cpp').is_file():
+    slot_check += '''
+#include "SmmuTakeover.h"
+static_assert(kDpuSmmuSlots > kDpuSmmuWritebackSlot && kDpuSmmuWritebackSlot == 12);
+static_assert(kExtScratchSlot < kDpuSmmuWritebackSlot);
+static_assert(kExtMaxPages <= kDpuSmmuSlotPages);
+'''
+    for gop in (ROOT / 'drivers/GopFramebuffer', ROOT.parent / 'GopFramebuffer',
+                ROOT.parent / 'UniXNU/drivers/GopFramebuffer'):
+        if (gop / 'NativeDpuBackend.h').is_file():
+            includes += ['-I', str(gop)]
+            slot_check += '''
+#include "NativeDpuBackend.h"
+constexpr unsigned dpSlots = ((1u << (kExtDirectSlots + 1)) - 1) << kExtSmmuSlotBase;
+static_assert((native_dpu::kDefaultSlotMaskMultiDpSafe & dpSlots) == 0);
+static_assert(native_dpu::kMaxDirectSlots <= kDpuSmmuWritebackSlot);
+static_assert(native_dpu::kMaxSlotPages <= kDpuSmmuSlotPages);
+'''
+            break
+subprocess.run(['c++', '-std=c++17', '-fsyntax-only', '-x', 'c++', *includes, '-'],
+               input=slot_check, text=True, check=True)
 
 bde_src = (PACKAGE / 'BootDiagExport.c').read_text()
 for marker in ('unixnu_dp_status', 'unixnu_dp_ctrl', 'd_dp_status[] BDE_DC', 'd_dp_ctrl[] BDE_DC'):
@@ -228,7 +260,11 @@ def extract_brace_block(src, signature):
 # Exercise real ShengExternalDisplay stop-pin (B1) and UBWC slot-matching/selection (M7/M8) methods.
 with tempfile.TemporaryDirectory() as tmp:
     t = Path(tmp)
+    if ext_src.count("= extSurfaceStride(surface, fmt, planes);") != 2:
+        raise SystemExit("external validation and submission must agree on the pitch")
     ext_inc = '\n\n'.join([
+        extract_brace_block(ext_src, 'inline uint64_t extSurfaceStride(').replace(
+            '&native_legacy_surface_plane_stride', 'native_legacy_surface_plane_stride'),
         extract_brace_block(ext_src, 'void releaseDirectSlots()'),
         extract_brace_block(ext_src, 'bool tryStopDpuAndReleaseSlots()'),
         extract_brace_block(ext_src, 'bool directSlotMatchesUbwc('),
@@ -255,6 +291,10 @@ struct OSObject {
     void retain() { ++refs; }
     void release() { assert(refs > 0); --refs; }
 };
+static uint64_t planePitch = 15360u;
+static uint64_t native_legacy_surface_stride(OSObject *) { return 3840u; }
+static uint64_t (*native_legacy_surface_plane_stride)(OSObject *, uint32_t) =
+    [](OSObject *, uint32_t i) { assert(i == 0u); return planePitch; };
 struct IOMemoryDescriptor : OSObject {
     uint64_t pa = 0;
     uint64_t len = 4096;
@@ -350,6 +390,15 @@ struct ExtHarness {
 int main() {
     ExtHarness h{};
     OSObject surf{};
+    // One-plane &BGA on 26C5035r reports width as its top-level stride.
+    assert(h.extSurfaceStride(&surf, 0x26424741u, 1u) == 15360u);
+    assert(h.extSurfaceStride(&surf, 0x26424741u, 0u) == 3840u);
+    assert(h.extSurfaceStride(&surf, 0x42475241u, 0u) == 3840u);
+    assert(h.extSurfaceStride(&surf, 0x52476841u, 0u) == 3840u);
+    planePitch = 0u;
+    assert(h.extSurfaceStride(&surf, 0x26424741u, 1u) == 3840u);
+    native_legacy_surface_plane_stride = nullptr;
+    assert(h.extSurfaceStride(&surf, 0x26424741u, 1u) == 3840u);
     IOMemoryDescriptor linMem{}; linMem.pa = 0x80000000ull; linMem.len = 1920u * 1080u * 4u;
     const uint32_t off1 = 0x10000u, pitch1 = 1920u * 4u, flag1 = 192u, tot1 = off1 + pitch1 * 1088u;
     IOMemoryDescriptor compA{}; compA.pa = 0x90000000ull; compA.len = tot1;

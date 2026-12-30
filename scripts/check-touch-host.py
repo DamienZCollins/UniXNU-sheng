@@ -9,13 +9,16 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+SPI = ROOT / 'drivers/QcomGeniSpi'
+if not (SPI / 'GeniSpi.c').is_file():
+    SPI = ROOT.parent / 'UniXNU/drivers/QcomGeniSpi'
 FW = ROOT / '.cache/firmware/novatek/novatek_nt36532_n81a_fw_csot.bin'
 CASES = [
-    ('geni-spi', ['drivers/QcomGeniSpi/Test/geni-spi.c', 'drivers/QcomGeniSpi/GeniSpi.c'], []),
+    ('geni-spi', [SPI / 'Test/geni-spi.c', SPI / 'GeniSpi.c'], []),
     ('nvt-protocol', ['drivers/ShengNovatekTouch/Test/nvt-protocol.c', 'drivers/ShengNovatekTouch/NvtProtocol.c'],
      [str(FW)] if FW.is_file() else []),
     ('touch-core', ['drivers/ShengNovatekTouch/Test/touch-core.c', 'drivers/ShengNovatekTouch/NvtTouchCore.c'], []),
-    ('touch-board', ['kits/sheng/TouchBoardTests.c'], []),
+    ('touch-board', ['package/TouchBoardTests.c'], []),
 ]
 
 with tempfile.TemporaryDirectory() as tmp:

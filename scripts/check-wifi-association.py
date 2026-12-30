@@ -23,7 +23,9 @@ join = 'int associate(apple80211req &rq) {' + section('case kAssociate: {', 'cas
 events = section('// events\n', 'using channel')
 link_type = 'struct link_event {' + section('struct link_event {', 'static_assert(sizeof(scan_result)')
 notifications = 'void post_event(' + section('void post_event(', '// ---- what the module tells us ----')
-callbacks = 'void on_connect_done(' + section('void on_connect_done(', '// What the address configuration exchanges')
+callbacks = 'void on_scan_done(' + section('void on_scan_done(', '// What the address configuration exchanges')
+callbacks += 'int bounds(apple80211req &rq) { uint32_t w[4]{}; ' + section('case kRssiBounds:', 'case kDriverVersion:') + '}\n'
+callbacks += 'int abort_scan() { ' + section('case kAbortScan:', 'case kVirtualIfState:') + '}\n'
 power = 'int power(apple80211req &rq) {' + section('case kPower: {', 'case kScanReq:')
 power_get = 'int power_get(apple80211req &rq) { nw_wifi_status st; visible_status(st); uint32_t w[6]{}; w[0]' + section('case kPower: w[0]', 'case kState:') + '}\n'
 scan = 'int scan(apple80211req &rq, uint32_t type = kScanReq) { struct Out { uint8_t raw[5120]; } out{}; nw_wifi_status st; visible_status(st);' + section('case kScanReq: case kScanReqMultiple: {', 'case kAssociate:')
@@ -62,6 +64,7 @@ struct apple80211req { uint32_t req_len; user_addr_t req_data; uint32_t req_kern
 static bool copy_fault, gUserJoin, gKeyed, gKeepJoin, had_bssid, had_key;
 static sheng_wifi_air gAir;
 static uint64_t gLinkUpMs;
+struct { uint32_t mhz[SHENG_WIFI_SCAN_FREQUENCIES]; uint32_t count; bool wildcard, success; unsigned active; } gScanPending;
 static uint64_t continuous_ms() { return mock_now_ms; }
 static constexpr uint32_t kScanReq = 10, kScanTypeCached = 3;
 static bool gPower = true, gLinkSuppressed, gAssocModern, gJoinPending;
@@ -81,9 +84,9 @@ static void (*sheng_wifi_awdl_radio_power)(int) = nullptr;
 static void sheng_wifi_wake() {}
 static unsigned gScanning, gScanCursor, gResultsShown, scan_calls;
 static int scan_error;
-static void *gCachedScan;
+using thread_call_t = void *;
+using thread_call_param_t = void *;
 static constexpr int kMillisecondScale = 1;
-static void cached_scan_done(void *, void *) {}
 static void *thread_call_allocate(void (*)(void *, void *), void *) { return reinterpret_cast<void *>(1); }
 static void clock_interval_to_deadline(unsigned, int, uint64_t *value) { *value = 1; }
 static void thread_call_enter_delayed(void *, uint64_t) {}
@@ -293,7 +296,16 @@ int main() {
     scan_error = -1; assert(scan(sr) == ENETDOWN && scan_calls == 1 && !gScanning);
     scan_error = 0; assert(scan(sr) == 0 && scan_calls == 2 && gScanning);
     gPower = false; assert(scan(sr) == ENETDOWN && scan_calls == 2);
+    on_scan_done(0);
     gPower = true; gLinkSuppressed = false; gAssocModern = true; physical.state = NW_STA_IDLE;
+    {
+        int32_t words[5] = {0, 0, 0, 0, 54321};
+        apple80211req br = {16, reinterpret_cast<user_addr_t>(words)};
+        assert(bounds(br) == 0 && words[0] == 1 && words[1] == -100 && words[2] == 0 && words[3] == -80);
+        assert(words[4] == 54321);
+        words[3] = 123; br.req_len = 12;
+        assert(bounds(br) == 0 && words[3] == 123);
+    }
     sent.clear(); on_connect_done(NW_RES_OK);
     assert(sent.empty()); // A callback cannot manufacture authorization from an idle snapshot.
     gJoinPending = true; on_connect_done(NW_RES_BAD_KEY);
@@ -377,13 +389,43 @@ int main() {
         assert(scan(sr) == 0 && scan_calls == sc0);   // 25 s < 60 s -> throttled to cache
         sheng_power_mode = SHENG_PM_AUTO; gPowerSaveMode = 7; gScanning = 0;
         memset(&gAir, 0, sizeof gAir);
-        assert(scan(sr) == 0 && scan_calls == sc0 + 1); // mode 7 (max throughput) scans on air and updates gLastPsScanMs = 200000
+        assert(scan(sr) == 0 && scan_calls == sc0 + 1);
+        on_scan_done(1);
+        assert(gLastPsScanMs == 200000 && gAir.every_ms == 200000);
         mock_now_ms = 240000; gScanning = 0; gPowerSaveMode = 0; sheng_power_mode = SHENG_PM_LOW_POWER;
         memset(&gAir, 0, sizeof gAir);
         assert(scan(sr) == 0 && scan_calls == sc0 + 1); // 40 s < 60 s under LPM -> throttled to cache
         mock_now_ms = 265000; gScanning = 0;
         memset(&gAir, 0, sizeof gAir);
         assert(scan(sr) == 0 && scan_calls == sc0 + 2); // 65 s >= 60 s -> on-air scan allowed
+        sent.clear(); on_scan_done(0); on_scan_cache_updated();
+        assert(sent.size() == 1 && sent[0].code == kEvScanDone && !gScanning && !gAir.every_ms);
+        assert(gLastPsScanMs == 200000); // failed scans cannot start a new throttle interval
+        scan_error = -1;
+        assert(scan(sr) == ENETDOWN && !gScanning && !gScanPending.active && gLastPsScanMs == 200000);
+        scan_error = 0;
+        assert(scan(sr) == 0 && gScanPending.active && gScanning);
+        assert(abort_scan() == 0); on_scan_done(1); on_scan_cache_updated();
+        assert(gLastPsScanMs == 200000 && !gAir.every_ms && sent.size() == 2);
+        assert(scan(sr) == 0 && gScanPending.active && gScanning);
+        scan_error = -1;
+        assert(scan(sr) == ENETDOWN && gScanning && gScanPending.active); // another caller's scan is still running
+        scan_error = 0;
+        sent.clear(); on_scan_done(1); on_scan_cache_updated(); on_scan_cache_updated();
+        assert(sent.size() == 2 && sent[0].code == kEvScanDone && sent[1].code == kEvScanCacheUpdated);
+        assert(gAir.every_ms == 265000 && gLastPsScanMs == 265000);
+        assert(scan(sr) == 0 && !gScanPending.active); // cached response outstanding
+        mock_now_ms += 65000;
+        assert(scan(sr) == 0 && gScanning && gScanPending.active);
+        sent.clear(); cached_scan_done(nullptr, nullptr);
+        assert(gScanning && gScanPending.active && sent.empty());
+        on_scan_done(1); on_scan_cache_updated();
+        assert(gAir.every_ms == mock_now_ms && sent.size() == 2 && !gScanning);
+        mock_now_ms += 65000;
+        assert(scan(sr) == 0 && gScanPending.active);
+        post_link_down(true, 0); sent.clear();
+        on_scan_done(1); on_scan_cache_updated();
+        assert(!gAir.every_ms && !gLastPsScanMs && sent.size() == 1);
         mock_bss_count = 0; sheng_power_mode = SHENG_PM_AUTO;
     }
     puts("PASS: wire layouts, credentials, real duplicate/switch joins, pending result, full async success/failure events, unauthorized callback rejection, idempotent power, teardown drain, power save and Apple80211 status IOCTLs");

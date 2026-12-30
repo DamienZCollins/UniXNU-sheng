@@ -7,7 +7,9 @@ parser=argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--tree',type=Path,default=Path.cwd(),help='resolved UniXNU tree with selected drivers and kits')
 tree=parser.parse_args().tree.resolve()
 cpu=tree/'drivers/ArmCpu/ArmCpu.cpp';soc=tree/'kits/Sm8550Platform'
-s=cpu.read_text();a=s[s.index('#define ARMCPU_SPI_SLOTS'):s.index('IOService *ArmCpu::probe')]
+s=cpu.read_text()
+topology=''.join(line+'\n' for line in s.splitlines() if line.startswith('#define ARMCPU_SMP_'))
+a=topology+s[s.index('#define ARMCPU_SPI_SLOTS'):s.index('IOService *ArmCpu::probe')]
 b=s[s.index('static IOReturn spiAttachUnlocked'):s.index('extern "C" uint64_t armcpu_spi_count')]
 gcc=(soc/'Sm8550Gcc.c').read_text().replace('#include <IOKit/IOLocks.h>','')
 body=a+b+gcc
@@ -30,6 +32,21 @@ enum {kIOReturnSuccess,kIOReturnNotReady,kIOReturnBadArgument,kIOReturnExclusive
 static uint32_t memory[0x10000/4];
 static uintptr_t gDist=reinterpret_cast<uintptr_t>(memory);
 static unsigned armcpu_gic_ready=1;
+enum {CLUSTER_TYPE_P=2};
+static uint8_t read8(uintptr_t base, unsigned offset) {
+ assert(base==gDist && offset<sizeof(memory)); return reinterpret_cast<uint8_t *>(memory)[offset];
+}
+static void write8(uintptr_t base, unsigned offset, uint8_t value) {
+ assert(base==gDist && offset<sizeof(memory)); reinterpret_cast<uint8_t *>(memory)[offset]=value;
+}
+static uint64_t read64(uintptr_t base, unsigned offset) {
+ assert(base==gDist && !(offset%8) && offset<=sizeof(memory)-8);
+ return memory[offset/4] | (static_cast<uint64_t>(memory[offset/4+1])<<32);
+}
+static void write64(uintptr_t base, unsigned offset, uint64_t value) {
+ assert(base==gDist && !(offset%8) && offset<=sizeof(memory)-8);
+ memory[offset/4]=static_cast<uint32_t>(value); memory[offset/4+1]=static_cast<uint32_t>(value>>32);
+}
 static uint32_t read32(uintptr_t base,unsigned offset){assert(base==gDist && offset<sizeof(memory));return memory[offset/4];}
 static void write32(uintptr_t base,unsigned offset,uint32_t value){
  assert(base==gDist && offset<sizeof(memory));
@@ -42,6 +59,8 @@ static bool waitClear(uintptr_t base,unsigned reg,uint32_t bits){return !(read32
 tests=r'''
 static void count(void *p){++*static_cast<unsigned *>(p);}
 int main(){
+ // The standalone SPI test starts with a single boot CPU and no pending sleep restore.
+ assert(gExpectedOnlineMask == 0 && gSpiSleepPendingRestore == 0 && gSpiNormalTargetMask == 0);
  memory[1]=31;unsigned a=0,b=0,c=0,d=0;uint32_t flags=0;uint64_t router=0;
  assert(!armcpu_spi_attach(493,false,count,&a,&flags,&router));assert((flags&3)==3);
  assert(!armcpu_spi_share(240,count,&b));assert(!armcpu_spi_share(240,count,&c));

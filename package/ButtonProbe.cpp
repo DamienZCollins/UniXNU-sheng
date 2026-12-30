@@ -20,6 +20,10 @@
 extern "C" {
 #include "BootResetCore.h"
 #include "ShengSleep.h"
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+extern volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
+extern volatile uint32_t native_backlight_bl_en[6] __attribute__((weak_import));
+#endif
 }
 
 extern "C" int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *) __attribute__((weak_import));
@@ -191,6 +195,7 @@ void buttonsThread(void *, wait_result_t) {
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
     // macOS loginwindow ignores a power button press shorter than its 350 ms debounce; hold a brief tap to 420 ms so a short press sleeps.
     uint64_t powerHoldUntil = 0, powerHoldDelta = 0;
+    bool wasPowerDown = false;
     nanoseconds_to_absolutetime(420ull * NSEC_PER_MSEC, &powerHoldDelta);
 #endif
     for (;;) {
@@ -202,6 +207,20 @@ void buttonsThread(void *, wait_result_t) {
         }
 #endif
         int swallow = __atomic_load_n(&gSwallowPower, __ATOMIC_ACQUIRE);
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+        if (physicalPower && !wasPowerDown && !swallow) {
+            const bool panelOff = &native_legacy_panel_off && __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE);
+            const bool gate = &native_backlight_bl_en && __atomic_load_n(&native_backlight_bl_en[0], __ATOMIC_ACQUIRE);
+            const uint32_t enabled = gate ? __atomic_load_n(&native_backlight_bl_en[5], __ATOMIC_ACQUIRE) : 0u;
+            if (sheng_sleep_display_wake_press(physicalPower, wasPowerDown, swallow, panelOff, gate, enabled)) {
+                if (IOPMrootDomain *root = IOService::getPMRootDomain()) {
+                    root->requestUserActive(root, "sheng power key");
+                    swallow = 1;
+                }
+            }
+        }
+        wasPowerDown = physicalPower;
+#endif
         if (swallow) {
             if (!sheng_sleep_swallow(&swallow, (mask & kReportPower) != 0)) mask &= ~kReportPower;
             __atomic_store_n(&gSwallowPower, swallow, __ATOMIC_RELEASE);
