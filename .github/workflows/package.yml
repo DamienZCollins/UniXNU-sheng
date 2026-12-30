@@ -1,12 +1,7 @@
 name: package
 
-# scripts/package.sh of this repository on a macOS runner, with UniXNU, NativeMetal
-# and uefi-sheng checkouts beside it. Companion commits are pinned in
-# configs/companion-pins.toml so every release tag and main build reproduces its
-# exact source revisions zero-config on forks: uses public default platform seed
-# 00000001 (fresh Data init uses aks-data-identity=2; normal boots default to
-# aks-data-identity=1) and default account unixnu/password when secrets are unset.
-
+# Maintenance builds for the existing 8 GiB installation only.
+# Never generate, overwrite or upload the installation seed from this branch.
 on:
   workflow_dispatch:
     inputs:
@@ -24,7 +19,7 @@ on:
         description: "UEFI RAM memory-map target (all builds boot-8gb.img, boot-12gb.img and boot-16gb.img)"
         type: choice
         options: ["all", "8gb", "12gb", "16gb"]
-        default: "all"
+        default: "8gb"
       unixnu_ref:
         description: "UniXNU core ref (empty: pinned configs/companion-pins.toml commit on tags/main, or matching branch on feature branches)"
         type: string
@@ -36,7 +31,7 @@ on:
       init_data:
         description: "Create a NEW installation seed if no saved seed exists (macos / iPadOS 27)"
         type: boolean
-        default: true
+        default: false
       data_size_gib:
         description: "Optional Data partition size in GiB (empty: board.toml default)"
         type: string
@@ -56,6 +51,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: package-${{ github.ref }}-${{ inputs.os }}-${{ inputs.page_size }}
@@ -287,48 +283,43 @@ jobs:
           path: UniXNU/.cache/apple-auth-deps
           key: apple-auth-deps-v0.1.3-mbedtls-3.6.2-${{ hashFiles('UniXNU/scripts/apple-auth-compat/anisetted/apple-auth-store-v1-md.patch') }}-${{ inputs.os }}
 
-      - uses: actions/cache/restore@v4
-        id: data-cache
-        if: steps.refs.outputs.uses_seed == 'true'
-        with:
-          path: |
-            ${{ steps.refs.outputs.work_dir }}/runtime/data.dbr
-            ${{ steps.refs.outputs.work_dir }}/runtime/inputs.json
-          key: ${{ steps.seed-key.outputs.key }}-${{ inputs.os }}-${{ steps.refs.outputs.effective_page }}
-
-      - name: prepare preserved Data seed
-        if: steps.refs.outputs.uses_seed == 'true'
+      - name: restore the original installation from this fork
         env:
-          INIT_DATA: ${{ inputs.init_data }}
+          GH_TOKEN: ${{ github.token }}
           WORK_DIR: ${{ steps.refs.outputs.work_dir }}
         run: |
           python3 - <<'PY'
-          import hashlib, json, os, pathlib, urllib.request
-          inputs = json.loads(pathlib.Path(os.environ['GITHUB_EVENT_PATH']).read_text()).get('inputs', {})
-          path = pathlib.Path(os.environ['WORK_DIR']) / 'runtime/data.dbr'
-          url = (inputs.get('data_seed_url') or '').strip()
-          digest = (inputs.get('data_seed_sha256') or '').strip().lower()
-          if url:
-              print('::add-mask::' + url)
-              if not url.startswith('https://') or len(digest) != 64 or any(c not in '0123456789abcdef' for c in digest):
-                  raise SystemExit('A seed URL requires HTTPS and its SHA-256')
-              with urllib.request.urlopen(url, timeout=120) as source:
-                  data = source.read(64 * 1024 * 1024 + 1)
-              if len(data) > 64 * 1024 * 1024 or hashlib.sha256(data).hexdigest() != digest:
-                  raise SystemExit('Seed size or SHA-256 mismatch')
-              if path.exists() and path.read_bytes() != data:
-                  raise SystemExit('Saved seed differs; preserve and inspect it instead of replacing this installation')
-              path.parent.mkdir(parents=True, exist_ok=True)
-              path.write_bytes(data)
-          if not path.is_file() and os.environ['INIT_DATA'] != 'true':
-              raise SystemExit('No saved seed. Supply the ORIGINAL seed for an existing installation, or select init_data for a FIRST installation')
+          import hashlib, io, json, os, pathlib, urllib.request, zipfile
+          event = json.loads(pathlib.Path(os.environ['GITHUB_EVENT_PATH']).read_text())
+          inputs = event['inputs']
+          expected = {'os':'macos','page_size':'16k','ram':'8gb','init_data':'false'}
+          if any(str(inputs.get(k,'')).lower() != v for k,v in expected.items()):
+              raise SystemExit('This branch supports only the existing 8 GiB macOS 16 KiB installation')
+          if any(inputs.get(k) for k in ('unique_chip_id','data_size_gib','data_seed_url','data_seed_sha256','unixnu_ref','nativemetal_ref')):
+              raise SystemExit('Use the pinned configuration and original Data seed')
+          base = os.environ['GITHUB_API_URL'] + '/repos/' + os.environ['GITHUB_REPOSITORY']
+          req = urllib.request.Request(base + '/actions/artifacts/18152415377/zip')
+          req.add_unredirected_header('Authorization','Bearer ' + os.environ['GH_TOKEN'])
+          with urllib.request.urlopen(req,timeout=120) as r:
+              blob = r.read(24 * 1024 * 1024)
+          if hashlib.sha256(blob).hexdigest() != 'e5bb8c8163cea665baf109ec1ac5edfcbc1b5bd468eb58af209fa0f88f22b45f':
+              raise SystemExit('Original installation archive could not be verified')
+          path = pathlib.Path(os.environ['WORK_DIR'])/'runtime'
+          path.mkdir(parents=True,exist_ok=True)
+          with zipfile.ZipFile(io.BytesIO(blob)) as src:
+              seed, record = (src.read(n) for n in ('data.dbr','inputs.json'))
+          if hashlib.sha256(seed).hexdigest() != json.loads(record)['inputs']['data_ramdisk']['sha256']:
+              raise SystemExit('Seed does not match the original installation manifest')
+          for name, data in (('data.dbr',seed), ('inputs.json',record)):
+              with (path/name).open('xb') as f:
+                  f.write(data)
+          print('Verified the original v1.0.2 installation archive and Data seed')
           PY
 
       - name: package
         working-directory: device
         env:
           UNIXNU_UNIQUE_CHIP_ID: ${{ steps.seed-key.outputs.seed }}
-          UNIXNU_LAB_PASSWORD: ${{ secrets.UNIXNU_LAB_PASSWORD }}
           UNIXNU_DATA_GIB: ${{ inputs.data_size_gib }}
           GITHUB_TOKEN: ${{ github.token }}
           INIT_DATA: ${{ inputs.init_data }}
@@ -337,10 +328,6 @@ jobs:
           RAM_TARGET: ${{ inputs.ram }}
           USES_SEED: ${{ steps.refs.outputs.uses_seed }}
         run: |
-          if [ -z "$UNIXNU_LAB_PASSWORD" ]; then
-            export UNIXNU_LAB_PASSWORD="password"
-            echo "::warning::UNIXNU_LAB_PASSWORD is not set; using public default password 'password' for user 'unixnu'. Change it after first login!"
-          fi
           args=(
             --os "$OS_PROFILE"
             --page-size "$PAGE_SIZE"
@@ -349,28 +336,7 @@ jobs:
             --unixnu ../UniXNU
             --uefi ../uefi-sheng
           )
-          if [ "$USES_SEED" = true ] && [ "$INIT_DATA" = true ]; then
-            args+=(--init-data)
-          fi
           scripts/package.sh "${args[@]}"
-
-      - uses: actions/cache/save@v4
-        if: always() && steps.refs.outputs.uses_seed == 'true' && steps.data-cache.outputs.cache-hit != 'true' && hashFiles(format('{0}/runtime/data.dbr', steps.refs.outputs.work_dir)) != ''
-        with:
-          path: |
-            ${{ steps.refs.outputs.work_dir }}/runtime/data.dbr
-            ${{ steps.refs.outputs.work_dir }}/runtime/inputs.json
-          key: ${{ steps.seed-key.outputs.key }}-${{ inputs.os }}-${{ steps.refs.outputs.effective_page }}
-
-      - name: installation seed backup
-        if: always() && steps.refs.outputs.uses_seed == 'true' && hashFiles(format('{0}/runtime/data.dbr', steps.refs.outputs.work_dir)) != ''
-        uses: actions/upload-artifact@v4
-        with:
-          name: installation-seed-${{ inputs.os }}-${{ steps.refs.outputs.effective_page }}
-          retention-days: 1
-          path: |
-            ${{ steps.refs.outputs.work_dir }}/runtime/data.dbr
-            ${{ steps.refs.outputs.work_dir }}/runtime/inputs.json
 
       - name: images
         uses: actions/upload-artifact@v4
@@ -378,8 +344,4 @@ jobs:
           name: images-${{ inputs.os }}-${{ steps.refs.outputs.effective_page }}${{ inputs.ram == 'all' && '' || format('-{0}', inputs.ram) }}
           retention-days: 1
           if-no-files-found: error
-          path: |
-            ${{ steps.refs.outputs.work_dir }}/boot/boot*.img
-            ${{ steps.refs.outputs.work_dir }}/payload/payload.img
-            ${{ steps.refs.outputs.work_dir }}/kernel/kernel.macho
-            ${{ steps.refs.outputs.work_dir }}/package.manifest.json
+          path: ${{ steps.refs.outputs.work_dir }}/boot/boot-8gb.img
