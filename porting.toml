@@ -22,6 +22,11 @@ next_action = ["Compare the effective status output whenever a profile, source o
 [[area.evidence]]
 kind = "source"
 reference = "board.toml"
+result = "The macOS 27.3 maintenance profile uses the v1.1.2 AKS defaults. The 930-byte command line sets aks-sls=3 and aks-keybag=1, keeps aks-data-identity=1 and contains no reset argument. The iPadOS profiles are unchanged."
+
+[[area.evidence]]
+kind = "source"
+reference = "board.toml"
 result = "Enabled dpu-ubwc=2 and log-display=1 in macos-27.3-26C5035r kernel_args (900 B < 1000 B) on branch feat/ubwc-scanout-4."
 
 [[area.evidence]]
@@ -1404,6 +1409,11 @@ next_action = ["Run a sustained transfer and an app installation.", "Test the re
 
 [[area.evidence]]
 kind = "source"
+reference = "board.toml"
+result = "The AKS change leaves usb=1, the QcomDwc3 selection and the device tree unchanged. No new hardware result is claimed."
+
+[[area.evidence]]
+kind = "source"
 reference = "https://github.com/UniXNU/QcomDwc3/commit/61dec8a73bf578217fca406339cb4948a5466fa8"
 result = "Pinned drivers/QcomDwc3 to 61dec8a73bf578217fca406339cb4948a5466fa8: defers xHCI port/hub power management and U3 suspend handling to the hardware power tree in ArmDTPlatform (armdt_platform_pm_tree) while keeping Linux ucsi.c and ps5169.c alignment intact."
 
@@ -2136,6 +2146,11 @@ next_action = ["Attach artifact paths and exact source revisions to the next ima
 
 [[area.evidence]]
 kind = "source"
+reference = "board.toml"
+result = "Two local repacks of the existing 8 GiB v4 image produced identical bytes. Only EFI/UniXNU/unixnu.toml changed among the eight FAT files. The normal boot entry and original Data seed were preserved. The candidate has not been booted."
+
+[[area.evidence]]
+kind = "source"
 reference = "scripts/usb-xhci-26C5035r.json"
 result = "The macOS 27.3 xHCI class layout gained method names. Its kernelcache hash, slot targets and diversities are unchanged."
 
@@ -2474,6 +2489,13 @@ findings = ["The export fixture supplies process name and UID callbacks for the 
 completion = ["Each claimed milestone has a reproducible command, a matching source/image revision and an accessible result."]
 limits = ["Source references in this record describe implemented behavior. Host and device status require their respective evidence entries."]
 next_action = ["Add captured host or device evidence when repeating a checkpoint on a known image."]
+
+[[area.evidence]]
+kind = "host"
+reference = "scripts/check-aks-diag-export-host.py"
+revision = "9f38207d6b989bb02a91904b901a1a5fa054ac1f"
+command = "python3 scripts/check-aks-diag-export-host.py --upstream-board upstream-board.toml"
+result = "The host test passed with the maintenance and v1.1.2 board files. It checks the exact AKS settings, forbids reset flags and exercises the diagnostic bounds and key store callbacks. Apple Account sign-in remains unverified."
 
 [[area.evidence]]
 kind = "source"
