@@ -283,6 +283,21 @@ if [ "$SKIP_EXTRACT" = 0 ] && [ -f "$DEVICE/scripts/extract-files.py" ]; then
   fi
 fi
 
+# The runtime addon is assembled before the UEFI preflight. Resolve its stock
+# Touch ID inputs first. The later firmware build reuses the verified cache.
+if [ "$OS_ARG" = macos-27 ] && [ "$NO_DEPS" = 0 ] && [ "$SKIP_EXTRACT" = 0 ] && [ -z "$VENDOR_SOURCE" ]; then
+  (
+    export UNIXNU_DEVICE="$DEVICE"
+    fp="$DEVICE/.cache/firmware/qcom/sm8550/sheng"
+    if [ ! -s "$fp/fpcsheng.mbn" ] || [ ! -s "$fp/keymint.mbn" ]; then
+      python3 "$DEVICE/scripts/download-sheng-firmware.py"
+      python3 "$DEVICE/scripts/extract-sheng-firmware.py" --delete-archive
+    fi
+  )
+  export UNIXNU_REQUIRE_FINGERPRINT_TA=1
+  echo "Touch ID: require manifest-verified FPC and KeyMint firmware during runtime assembly"
+fi
+
 run_unixnu() {
   if [ -n "$DEFCONFIG_OVERRIDE" ]; then
     python3 - "$ROOT" "$DEVICE" "$DEFCONFIG_OVERRIDE" "$@" <<'PY'
