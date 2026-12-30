@@ -13,13 +13,14 @@
 #include "ShengDisplayStandby.h"
 
 extern "C" {
+bool sheng_dpu9_panel_try_enter(void);
+void sheng_dpu9_panel_leave(void);
 extern volatile int32_t native_dpu9_stats[8];   // ShengDpu9Backend.cpp: [0] registered, [4] frames latched
 boolean_t ml_set_interrupts_enabled(boolean_t enable);
 }
 
 namespace {
 struct PanelRate {
-    IOLock *flips;   // held by a flip while it programs CTL 0, and by a switch until the hardware took it
     IOLock *lock;    // the fields below
     uint32_t want;
     bool recheck, retry, asleep;
@@ -27,13 +28,16 @@ struct PanelRate {
 };
 PanelRate *volatile gRate;   // on the heap: the kernel's __DATA is short of room
 
-int enter(void *ctx, int exclusive) {
+int enter(void *, int exclusive) {
     if (!sheng_display_live_enter()) return -1;
-    if (exclusive) IOLockLock(static_cast<PanelRate *>(ctx)->flips);
+    if (exclusive && !sheng_dpu9_panel_try_enter()) {
+        sheng_display_live_leave();
+        return -1;
+    }
     return 0;
 }
-void leave(void *ctx, int exclusive) {
-    if (exclusive) IOLockUnlock(static_cast<PanelRate *>(ctx)->flips);
+void leave(void *, int exclusive) {
+    if (exclusive) sheng_dpu9_panel_leave();
     sheng_display_live_leave();
 }
 uint32_t readReg(void *, unsigned block, uint32_t offset) {return sheng_display_live_read(block, offset);}
@@ -97,24 +101,15 @@ extern "C" void sheng_panel_rate_probe(void) {
     }
     PanelRate *g = static_cast<PanelRate *>(IOMallocZero(sizeof(PanelRate)));
     if (!g) return;
-    g->flips = IOLockAlloc();
     g->lock = IOLockAlloc();
     g->want = g->shown.want_hz = hz;
     thread_t thread = nullptr;
-    if (!g->flips || !g->lock) {
-        if (g->flips) IOLockFree(g->flips);
-        if (g->lock) IOLockFree(g->lock);
+    if (!g->lock) {
         IOFree(g, sizeof(PanelRate));
         return;
     }
     __atomic_store_n(&gRate, g, __ATOMIC_RELEASE);
     if (kernel_thread_start(rateThread, g, &thread) == KERN_SUCCESS) thread_deallocate(thread);
-}
-
-// A flip on CTL 0 (ShengDpu9Backend.cpp) brackets its register writes with these. Null, and free, without panel-hz.
-extern "C" IOLock *sheng_panel_rate_flip_lock(void) {
-    PanelRate *g = __atomic_load_n(&gRate, __ATOMIC_ACQUIRE);
-    return g ? g->flips : nullptr;
 }
 
 // After a wake, a standby exit, or an external display coming or going: confirm the rate, and put it back if the registers were lost.

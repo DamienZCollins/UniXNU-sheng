@@ -36,8 +36,8 @@ if not probe.index('PE_parse_boot_argn("panel-hz"') < probe.index('return;') < p
     fail('without panel-hz nothing may be allocated')
 if 'vsync != 60' not in probe:
     fail('panel-hz needs clients paced at 60 Hz')
-if 'return g ? g->flips : nullptr;' not in rate:
-    fail('without panel-hz a flip must take no lock')
+if '->flips' in rate or 'sheng_panel_rate_flip_lock' in rate:
+    fail('do not add another lock to the compositor')
 
 standby = (PACKAGE / 'ShengDisplayStandby.cpp').read_text()
 live = body(standby, 'extern "C" int sheng_display_live_enter(')
@@ -53,14 +53,75 @@ if 'sheng_panel_rate_probe();' not in body(standby, 'extern "C" void sheng_displ
 
 backend = (PACKAGE / 'ShengDpu9Backend.cpp').read_text()
 flushes = ('sm8550_dpu9::kCtlFlush, ', 'programCtl0Mixers(')   # a write of the register, and the function that ends in one
-held = [body(backend, name) for name in ('static bool dpu9Present(', 'static bool dpu9Blank(')]
+# The four-layer DPU also flushes on stop and DMA4/5 hand-off. All share the same hardware lock.
+held = [body(backend, name) for name in (
+    'static bool dpu9PresentWithBackground(', 'static bool dpu9Blank(', 'static void dpu9Stop(',
+    'bool sheng_dpu9_release_dma45(', 'static bool dpu9RunDeferredStop(Dpu9State *', 'static bool dpu9PollLatched(')]
 for text in held:
-    if 'FlipHold hold;' not in text or text.index('FlipHold hold;') > min(text.index(f) for f in flushes if f in text):
-        fail(f'{text.splitlines()[0]} programs CTL 0 without holding off a rate switch')
-mixers = body(backend, 'static void programCtl0Mixers(')
-for flush in flushes:
-    if backend.count(flush) != sum(text.count(flush) for text in (*held, mixers)):
-        fail('something else than a flip or a blank flushes CTL 0')
+    ops = [text.index(f) for f in (*flushes, 'pollDeferredDetachLocked(') if f in text]
+    if not ops or 'hwLock();' not in text or text.index('hwLock();') > min(ops):
+        fail(f'{text.splitlines()[0]} needs hwLock before programming the panel')
+for flush in (*flushes, 'pollDeferredDetachLocked('):
+    sections = [*held, body(backend, 'static void programCtl0Mixers('),
+                body(backend, 'static bool pollDeferredDetachLocked(')]
+    if backend.count(flush) != sum(text.count(flush) for text in sections):
+        fail('unaccounted CTL 0 flush or deferred detach')
+
+# Use the actual gate and standby wrappers, including every contended and refused transition.
+unit = r'''
+#include <cassert>
+#include <cstdio>
+struct State {
+    bool started, blanked, blankPendingClear, stopPendingClear, stopNeedsDetach;
+    unsigned pendingFlushMask;
+    bool dma45DetachPending;
+    struct { bool pending; } video;
+} gDpu9{};
+bool idle, live, locked, busy, have;
+int hw;
+int *gDpu9HwLock;
+bool IOLockTryLock(int *lock) {
+    assert(live && !locked && lock == &hw && have);
+    locked = !busy; return locked;
+}
+void hwUnlock() { assert(locked && live); locked = false; }
+int sheng_display_live_enter() { assert(!live); live = !idle; return live; }
+void sheng_display_live_leave() { assert(live && !locked); live = false; }
+'''
+for source, marker in ((backend, 'bool sheng_dpu9_panel_try_enter(void) {'),
+                       (backend, 'void sheng_dpu9_panel_leave(void) {'),
+                       (rate, 'int enter(void *, int exclusive) {'),
+                       (rate, 'void leave(void *, int exclusive) {')):
+    unit += body(source, marker) + '\n}\n'
+unit += r'''
+int main() {
+    unsigned attempts = 0;
+    for (unsigned bits = 0; bits < 2048; ++bits) {
+        idle = bits & 1;
+        busy = bits & 2;
+        have = !(bits & 4);
+        gDpu9HwLock = have ? &hw : nullptr;
+        gDpu9 = {!(bits & 8), !!(bits & 16), !!(bits & 32), !!(bits & 64),
+                 !!(bits & 128), (bits & 256) ? 2u : 0u, !!(bits & 512), {!!(bits & 1024)}};
+        for (int exclusive = 0; exclusive <= 1; ++exclusive) {
+            const bool ok = enter(nullptr, exclusive) == 0;
+            assert(ok == (exclusive ? bits == 0 : !idle));
+            assert(live == ok && locked == (exclusive && ok));
+            if (ok) leave(nullptr, exclusive);
+            assert(!live && !locked);
+            ++attempts;
+        }
+    }
+    std::printf("PASS: %u panel / DPU gate transitions\n", attempts);
+}
+'''
+with tempfile.TemporaryDirectory() as tmp:
+    src, exe = Path(tmp) / 'gate.cpp', Path(tmp) / 'gate'
+    src.write_text(unit)
+    subprocess.run(['c++', '-std=c++17', '-Wall', '-Wextra', '-Werror', '-O1',
+                    '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
+                    str(src), '-o', str(exe)], check=True)
+    subprocess.run([str(exe)], check=True)
 
 export = (PACKAGE / 'BootDiagExport.c').read_text()
 if 'unixnu_panel_hz, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,' not in export:

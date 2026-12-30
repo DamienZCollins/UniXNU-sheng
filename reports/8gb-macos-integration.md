@@ -1,6 +1,10 @@
 # macOS 27.3 integration on the 8 GiB sheng
 
-Base: v1.0.2 plus the existing fork configuration at 9e924e6. Runtime verification is pending. These changes do not require erasing Data.
+The original 8 GiB configuration at 9e924e6 and the changes through f21c946 are merged with [v1.1.2](https://github.com/UniXNU/UniXNU-sheng/releases/tag/v1.1.2). The device uses macOS 27.3 (26C5035r) and 16 KiB CPU pages. The build targets an existing installation and requires the original installation seed. Runtime checks on the tablet are pending.
+
+The core, NativeMetal, UEFI, device modules, feeds and component lock match the release. This includes the display composition, cursor, A740 submission, QcomIris and NativeTouchID changes. The board configuration and the manual boot-only workflow match f21c946. A successful host check cannot establish Apple Account sign-in, biometric enrollment, battery life or physical display modes.
+
+The selections below are scoped ports. Some were already in the release and some required an adaptation.
 
 ## Selected board changes
 
@@ -14,7 +18,7 @@ Base: v1.0.2 plus the existing fork configuration at 9e924e6. Runtime verificati
 | [#319](https://github.com/UniXNU/UniXNU-sheng/pull/319) by zus12873 | `42832dd8aba5` | missing temperature report |
 | [#333](https://github.com/UniXNU/UniXNU-sheng/pull/333) by mataht | `baf2de7f6cc8` | WN8030 modifier mapping |
 | [#371](https://github.com/UniXNU/UniXNU-sheng/pull/371) by lihaoyun6 | `a30cae188c4f` | display enumeration |
-| [#373](https://github.com/UniXNU/UniXNU-sheng/pull/373) by lihaoyun6 | `af9f829a54cd` | dark-panel wake only, adapted to the 1.0.2 button loop |
+| [#373](https://github.com/UniXNU/UniXNU-sheng/pull/373) by lihaoyun6 | `af9f829a54cd` | dark-panel wake only, on the release physical press edge |
 | [#380](https://github.com/UniXNU/UniXNU-sheng/pull/380) by NoobMaster233 | `10f40740a2a2` | single-plane DP pitch |
 | [#301](https://github.com/UniXNU/UniXNU-sheng/pull/301) by thirjp | `6fad5ea677ce` | optional panel timing |
 | [#316](https://github.com/UniXNU/UniXNU-sheng/pull/316) by NoobMaster233 | `34cd8748ee59` | two-lane HBR3 and fallback |
@@ -23,11 +27,11 @@ Base: v1.0.2 plus the existing fork configuration at 9e924e6. Runtime verificati
 
 ## Additional changes
 
-The v1.1.0 scan ABI and board callbacks are paired with the driver at 247804bdb864f8ac7c7f3f105ed00954ebaae171. This includes the firmware recovery change. The DP host check uses 03752e64881af734a1b95e0be012194d6e590186 from the same series. Other companion pins remain unchanged.
+The v1.1.0 scan ABI and board callbacks are paired with the driver at 247804bdb864f8ac7c7f3f105ed00954ebaae171. This includes the firmware recovery change. The DP host check uses 03752e64881af734a1b95e0be012194d6e590186 from the same series. The release pins supersede the original standalone backports.
 
 The association test reproduced a new 60-second power-save throttle after a failed scan. The board now timestamps completed wildcard sweeps, keeps radio and cached completions separate, and preserves the active scan on a merged submission error. The test covers failure, abort, overlapping requests, delayed cached events and disconnect. The host models do not drive a physical radio.
 
-The v1.1.0 camera revision 8d4d13150ff062154538525111593afec412b330 and the UVC description use BT.709. No camera enablement flag changes. The standby readiness hunk is from 68001ad394c6af54f629b8e81e23ba68d7c0850d. The power key keeps its separate dark-panel wake path. Panel timing remains at the original default.
+The v1.1.0 camera revision 8d4d13150ff062154538525111593afec412b330 and the UVC description use BT.709. No camera enablement flag changes. The standby readiness hunk is from 68001ad394c6af54f629b8e81e23ba68d7c0850d. The dark-panel wake path shares the physical button edge with the release lock-screen sleep path. A wake press and its release are consumed together. The optional panel timing change uses the DPU hardware lock and retries after contention. The default stays at 120 Hz.
 
 The board invalidates delayed Wi-Fi tickets on disconnect, abort, clear and radio completion. A stale response cannot complete a newer request. A settled link can scan for hidden names even while power saving. The test reproduced the extra completion before the ticket fix. The display hotplug port keeps this revision's DP callback retention API and queries the service held by the caller during start, avoiding a separate global instance pointer.
 
@@ -35,11 +39,13 @@ The pager fixture uses the pinned XNU source with the device patches in series o
 
 ## Host compatibility and tablet access
 
-The GPR ready query uses explicit zero initialization without changing its wire fields. The audio client, command and effect tests pass under Clang 21 on Linux. The HAL case still needs macOS. Compare the original board configuration and this branch with `python3 scripts/check-aks-diag-export-host.py --upstream-board PATH`. No key service driver change is made by this test.
+The GPR ready query uses explicit zero initialization without changing its wire fields. The audio client, command and effect tests pass under Clang 21 on Linux. The HAL case passed separately on a macOS runner before this merge. Compare the original board configuration and this branch with `python3 scripts/check-aks-diag-export-host.py --upstream-board PATH`. No key service driver change is made by this test.
 
 [Sheng Desk](../tools/sheng-desk/README.md) is a separate foreground tool for tablet use. It provides a system keyboard shortcut, a 20-minute idle wake option and selected board status fields. This desktop approach avoids requiring a login-window agent or a new kernel HID path. It is optional and is never installed by the boot image.
 
 ## Validation
+
+The merged source passed 56 host checks. This includes 4,096 panel transition cases and the new video and cursor paths. Linux skips the Darwin HAL and camera ABI subchecks. The camera objects were also cross-compiled for arm64e. A separate host fixture ran 256 combinations through the merged button loop. The AKS export fixture supplies the new process and user callbacks and checks the per-user fields. These checks do not exercise real keys, a live fingerprint sensor or Apple Account authentication.
 
 Run the board host checks with Clang and ASan/UBSan. The Bluetooth shared test uses --tree pointing to the resolved macOS tree. The event test accepts --source for the pinned XNU kern_event.c. The firmware reader supports --vfs-only when the on-disk blobs have not been staged. The keyboard controller command check requires separately extracted firmware.
 

@@ -57,7 +57,7 @@ static void iteration() {
 }
 static unsigned gMmioReady, gStandbyWaitNeeded, sheng_system_sleeping;
 ''' + between(display, 'extern "C" bool sheng_display_standby_mmio_ready(void) {',
-              'extern "C" void sheng_display_standby_sleep_quiesce(void) {')
+              'extern "C" bool sheng_display_standby_clocks_gated(void) {')
 unit += r'''
 int main() {
     bt.sleep_requested = 1;
