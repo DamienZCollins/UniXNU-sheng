@@ -10,7 +10,7 @@ ROOT = Path(__file__).resolve().parents[1]
 PACKAGE = ROOT / 'package'
 
 
-def verify_profile(path: Path, *, upstream: bool) -> None:
+def verify_profile(path: Path) -> None:
     board = tomllib.loads(path.read_text())
     base_tokens = board['payload']['kernel_args']
     macos_tokens = board['os_overrides']['macos-27.3-26C5035r']['payload']['kernel_args']
@@ -18,8 +18,7 @@ def verify_profile(path: Path, *, upstream: bool) -> None:
     def aks_flags(tokens):
         return sorted(t for t in ' '.join(tokens).split() if t.partition('=')[0] == 'aks' or t.startswith('aks-'))
     assert aks_flags(base_tokens) == sorted(['aks=1', 'aks-sls=3']), 'unexpected base profile'
-    expected = ['aks=1', 'aks-data-identity=1']
-    expected += ['aks-sls=3', 'aks-keybag=1'] if upstream else ['aks-keybag=0']
+    expected = ['aks=1', 'aks-sls=3', 'aks-data-identity=1', 'aks-keybag=1']
     assert aks_flags(macos_tokens) == sorted(expected), 'unexpected macOS AKS profile'
     assert not any(t.partition('=')[0] in ('data-reset', 'passcode-reset', 'acm_fastsim')
                    for t in macos_joined.split()), 'unexpected maintenance flag'
@@ -28,11 +27,11 @@ def verify_profile(path: Path, *, upstream: bool) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--upstream-board', type=Path, help='Also verify the unmodified v1.0.2 board.toml')
+    parser.add_argument('--upstream-board', type=Path, help='Also verify the upstream board.toml')
     args = parser.parse_args()
-    verify_profile(ROOT / 'board.toml', upstream=False)
+    verify_profile(ROOT / 'board.toml')
     if args.upstream_board:
-        verify_profile(args.upstream_board, upstream=True)
+        verify_profile(args.upstream_board)
 
     with tempfile.TemporaryDirectory(prefix='sheng-aks-diag-') as tmp_s:
         tmp = Path(tmp_s)
