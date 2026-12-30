@@ -2,7 +2,7 @@
 
 The original 8 GiB configuration at 9e924e6 and the changes through f21c946 are merged with [v1.1.2](https://github.com/UniXNU/UniXNU-sheng/releases/tag/v1.1.2). The device uses macOS 27.3 (26C5035r) and 16 KiB CPU pages. The build targets an existing installation and requires the original installation seed. Runtime checks on the tablet are pending.
 
-The core, NativeMetal, UEFI, device modules, feeds and component lock match the release. This includes the display composition, cursor, A740 submission, QcomIris and NativeTouchID changes. The board configuration and the manual boot-only workflow match f21c946. A successful host check cannot establish Apple Account sign-in, biometric enrollment, battery life or physical display modes.
+The core, NativeMetal, UEFI, feeds and component lock match the release. The only device submodule change from v1.1.2 is QcaBluetooth. This includes the display composition, cursor, A740 submission, QcomIris and NativeTouchID changes. The board configuration and the manual boot-only workflow match f21c946. A successful host check cannot establish Apple Account sign-in, biometric enrollment, battery life or physical display modes.
 
 The selections below are scoped ports. Some were already in the release and some required an adaptation.
 
@@ -24,6 +24,14 @@ The selections below are scoped ports. Some were already in the release and some
 | [#316](https://github.com/UniXNU/UniXNU-sheng/pull/316) by NoobMaster233 | `34cd8748ee59` | two-lane HBR3 and fallback |
 | [#327](https://github.com/UniXNU/UniXNU-sheng/pull/327) by ivkiwi | `5baa042ad451` | dyld retry and null trace guard |
 | [#332](https://github.com/UniXNU/UniXNU-sheng/pull/332) by mataht | `33f8b9179de6` | deferred external display registration with a retained instance |
+
+## Bluetooth keyboard readiness
+
+The device selects [QcaBluetooth #12](https://github.com/UniXNU/QcaBluetooth/pull/12) at `ce1e365f52dec190dc8db9134e995792226039c4`. This changes the built-in transport. The controller firmware and the macOS Bluetooth services stay at their original versions. The separate [board change #260](https://github.com/UniXNU/UniXNU-sheng/pull/260) handles sleep power requests.
+
+A low-energy keyboard connection can reach the remote version exchange and then wait for the initial data length event until it times out. If both sides advertise Data Length Extension and no length event has arrived, the new driver reports the default length to the host. Real controller notifications still pass through. The patch also handles queued events during transmit flush.
+
+Both revisions passed their runtime tests. A separate ASan and UBSan fixture varied H4 fragmentation, feature bits, prior length notification, disconnect, receive capacity and connection type. In the 128 cases that required an initial event, the release produced 0 and the new revision produced 128. Neither revision added a notification in the other 1,920 cases. These inputs simulate controller traffic. Hardware testing must verify pairing, text entry and reconnection after sleep.
 
 ## Additional changes
 
