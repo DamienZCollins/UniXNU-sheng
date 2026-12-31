@@ -45,6 +45,8 @@ static void test_cpu_thermal_caps(void)
     assert(mem_active == 0);
     sheng_thermal_mem_update(&mem_active, 90000);
     assert(mem_active == 1);
+    sheng_thermal_mem_update(&mem_active, THERMAL_NONE);
+    assert(mem_active == 1);
     sheng_thermal_mem_update(&mem_active, 85000);
     assert(mem_active == 1);
     assert(sheng_thermal_domain_cap_pct(1, 80000, 80000, 0, 0, 1, mem_active) == 85u);
@@ -79,6 +81,7 @@ static void test_gpu_thermal_and_dcvs(void)
     assert(sheng_gpu_thermal_cap_level(&st, 86500, 0, 8, 1) == 7u && st.tier == 1u);
     assert(sheng_gpu_thermal_cap_level(&st, 92000, 0, 8, 1) == 6u && st.tier == 2u);
     assert(sheng_gpu_thermal_cap_level(&st, 96000, 0, 8, 1) == 4u && st.tier == 3u);
+    assert(sheng_gpu_thermal_cap_level(&st, THERMAL_NONE, 0, 8, 1) == 4u && st.tier == 3u);
     assert(sheng_gpu_thermal_cap_level(&st, 94500, 0, 8, 1) == 4u && st.tier == 3u);
     assert(sheng_gpu_thermal_cap_level(&st, 93900, 0, 8, 1) == 6u && st.tier == 2u);
     assert(sheng_gpu_thermal_cap_level(&st, 85900, 0, 8, 1) == 8u && st.tier == 0u);
@@ -124,6 +127,28 @@ static void test_gpu_thermal_and_dcvs(void)
 
 static void test_snapshot_freshness(void)
 {
+    struct sheng_gpu_thermal_sample last = {THERMAL_NONE, 0u};
+    ShengThermalBoostSnapshot sample = {0};
+    sample.sample_count = 1u;
+    sample.sample_ns = 5000000000ull;
+    sample.gpu_mc = 95000;
+    sample.pressure_level = 3u;
+    assert(sheng_gpu_thermal_update(&last, &sample, 5000000000ull));
+    sample.gpu_mc = 60000;
+    sample.pressure_level = 0u;
+    assert(!sheng_gpu_thermal_update(&last, 0, 5000000000ull));
+    assert(!sheng_gpu_thermal_update(&last, &sample, 7000000001ull));
+    assert(!sheng_gpu_thermal_update(&last, &sample, 4800000000ull));
+    assert(last.mc == 95000 && last.pressure == 3u);
+    sample.over_any = THERMAL_PARTIAL_GROUP(THERMAL_GROUP_GPU);
+    assert(!sheng_gpu_thermal_update(&last, &sample, 5000000000ull) && last.mc == 95000);
+    sample.gpu_mc = 98000;
+    assert(!sheng_gpu_thermal_update(&last, &sample, 5000000000ull) && last.mc == 98000);
+    sample.over_any = 0u;
+    sample.gpu_mc = THERMAL_NONE;
+    assert(!sheng_gpu_thermal_update(&last, &sample, 5000000000ull) && last.mc == 98000);
+    sample.gpu_mc = 90000;
+    assert(sheng_gpu_thermal_update(&last, &sample, 5000000000ull) && last.mc == 90000 && last.pressure == 0u);
     /* Exact / age <= max_age: fresh. */
     assert(sheng_thermal_snapshot_fresh(1, 5000000000ull, 5000000000ull, 2000000000ull) == 1);
     assert(sheng_thermal_snapshot_fresh(1, 5000000000ull, 7000000000ull, 2000000000ull) == 1);

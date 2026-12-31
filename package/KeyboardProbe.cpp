@@ -11,7 +11,7 @@
 //   5  controller power-on: reset released, 20 ms, sleep released; boot ROM id 0xc8 in state 0
 //   6  the RAM image (the pinned MCU_Upgrade.bin): header, 99 data blocks, verify, boot
 //   7  serving: one 68-byte frame read per controller interrupt
-// While serving, an attach message creates the HID device (KeyboardCover.cpp) and a detach message terminates it. A cover whose link
+// The first attach creates a persistent HID device (KeyboardCover.cpp). Detach updates its presence after debounce. A cover whose link
 // to the controller drops and returns without a detach message keeps its HID device and is sent its state again (KeyboardLink.h): its
 // own controller is powered through the pogo pins and may have restarted. Input passes while the
 // cover is neither closed over the screen (lid) nor folded behind the tablet (tablet mode); otherwise keys and fingers are released, the
@@ -54,6 +54,7 @@ extern "C" void sheng_keyboard_cover_static_init(void) __asm__("__GLOBAL__sub_I_
 extern "C" IOService *sheng_keyboard_cover_allocate(void);
 extern "C" void sheng_keyboard_cover_input(IOService *, const uint8_t *, uint32_t);
 extern "C" void sheng_keyboard_cover_enable(IOService *, bool);
+extern "C" void sheng_keyboard_cover_presence(IOService *, bool);
 extern "C" void sheng_keyboard_cover_tick(IOService *);
 extern "C" void sheng_keyboard_cover_output_sink(void (*)(void *, uint8_t), void *);
 extern "C" void sheng_battery_keyboard_attached(int) __attribute__((weak_import));
@@ -154,7 +155,7 @@ struct Keyboard {
     volatile uint32_t mcuIrqs, hallIrqs;
     volatile uint32_t capsWanted, capsRequests;
     volatile uint32_t backlightWanted, backlightRequests;
-    volatile uint32_t micLedRequests, blankRequests;
+    volatile uint32_t micLedRequests, blankRequests, sleepRelease;
     // Thread state.
     uint32_t hallSeen, capsSeen, backlightSeen, micLedSeen, blankSeen;
     kb_link link;                 // whether the cover is on and whether its link is up (KeyboardLink.h)
@@ -581,6 +582,7 @@ void attachCover() {
     kb->caps = false;                 // the controller keeps the Caps Lock LED between attaches; the system starts with it off
     kb->service.statePending = true;
     if (!kb->hid) kb->hid = createHid();
+    if (kb->hid) sheng_keyboard_cover_presence(kb->hid, true);
     if (kb->hid) sheng_keyboard_cover_enable(kb->hid, kb->inputEnabled);
     else bump(8, 1 << 24);
     kb->service.keepalive = now;
@@ -597,6 +599,7 @@ void detachCover() {
     endRound("detach");               // a token still owed to the round is dropped when it comes
     releaseInputs();
     if (kb->hid) sheng_keyboard_cover_enable(kb->hid, false);
+    if (kb->hid) sheng_keyboard_cover_presence(kb->hid, false);
     if (sheng_battery_keyboard_attached) sheng_battery_keyboard_attached(0);
     // Keep kb->hid persistent across cover detach/re-attach so WindowServer/systemsettingsagent never churns.
     native_keyboard_stats[8] = native_keyboard_stats[8] & ~0xff;
@@ -634,6 +637,7 @@ void resumeCover() {
     kb->lastInputMs = now;
     kb->service.statePending = true;
     kb->service.keepalive = now;
+    if (kb->hid) sheng_keyboard_cover_presence(kb->hid, true);
     if (kb->hid) sheng_keyboard_cover_enable(kb->hid, kb->inputEnabled);
     if (sheng_battery_keyboard_attached) sheng_battery_keyboard_attached(1);
     native_keyboard_stats[8] = native_keyboard_stats[8] & ~2;
@@ -862,6 +866,7 @@ bool handleFrame() {
             kb->lastInputMs = now64;
             kb->service.keepalive = now64;
             kb->service.statePending = true;
+            if (kb->hid && kb->link.attached) sheng_keyboard_cover_presence(kb->hid, true);
             if (kb->hid) sheng_keyboard_cover_enable(kb->hid, kb->inputEnabled);
             if (sheng_battery_keyboard_attached) sheng_battery_keyboard_attached(1);
         } else {
@@ -886,7 +891,9 @@ bool handleFrame() {
     kb_trace_push(&kb->trace, now, traceKind(kind));
     switch (kind) {
     case Wn8030Keyboard: case Wn8030Consumer: case Wn8030Touchpad:
-        if (kb->hid && kb->inputEnabled && !screenExplicitlyBlanked()) {
+        if (kb->hid && kb->inputEnabled && !screenExplicitlyBlanked() &&
+            kb_link_accepts_input(&kb->link, kb->detachPending, kb->cyclePhase,
+                &sheng_system_sleeping && __atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE) != 0)) {
             uint8_t keyboard[WN8030_KEYBOARD_REPORT];
             uint8_t touchpad[WN8030_TOUCHPAD_REPORT];
             const uint8_t *report = f.report;
@@ -990,7 +997,7 @@ bool recoverController() {
     releaseInputs();
     endRound("controller reload");
     wn8030_auth_reset(&kb->auth);
-    kb->detachPending = false;
+    // Only a new positive announcement cancels a pending physical detach.
     kb->cyclePhase = 0;
     kb->authSinceEpoch = 0;
     wr32(pin(PinIrq), kIntrCfg, rd32(pin(PinIrq), kIntrCfg) & ~1u);
@@ -1094,6 +1101,8 @@ void serve() {
             kb->micLedSeen = micReq;
             kb->service.statePending = kb->link.attached;
         }
+        // Do this on the controller owner, even if sleep was already cancelled.
+        if (__atomic_exchange_n(&kb->sleepRelease, 0u, __ATOMIC_ACQ_REL)) releaseInputs();
         const uint32_t blankReq = __atomic_load_n(&kb->blankRequests, __ATOMIC_ACQUIRE);
         if (blankReq != kb->blankSeen) {
             kb->blankSeen = blankReq;
@@ -1164,6 +1173,7 @@ void serve() {
             kb->capsSeen != __atomic_load_n(&kb->capsRequests, __ATOMIC_ACQUIRE) ||
             kb->backlightSeen != __atomic_load_n(&kb->backlightRequests, __ATOMIC_ACQUIRE) ||
             kb->micLedSeen != __atomic_load_n(&kb->micLedRequests, __ATOMIC_ACQUIRE) ||
+            __atomic_load_n(&kb->sleepRelease, __ATOMIC_ACQUIRE) ||
             kb->blankSeen != __atomic_load_n(&kb->blankRequests, __ATOMIC_ACQUIRE) ||
             kb->tokenSeen != __atomic_load_n(&kb->tokenSeq, __ATOMIC_ACQUIRE))
             clear_wait(current_thread(), THREAD_AWAKENED);
@@ -1236,6 +1246,12 @@ extern "C" void sheng_keyboard_blank_changed(void) {
     if (!gKb) return;
     __atomic_fetch_add(&gKb->blankRequests, 1u, __ATOMIC_RELEASE);
     thread_wakeup((event_t)&gWake);
+}
+
+extern "C" void sheng_keyboard_sleep_release(void) {
+    if (!gKb) return;
+    __atomic_store_n(&gKb->sleepRelease, 1u, __ATOMIC_RELEASE);
+    sheng_keyboard_blank_changed();
 }
 
 extern "C" void sheng_kb_backlight_apply(uint32_t level) {

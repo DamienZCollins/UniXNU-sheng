@@ -136,6 +136,10 @@ int main()
     // Edge case: tiny request buffer (< 12 bytes) yields 0 payload and no underflow.
     bool tinyEof = true;
     assert(computeChunkSize(0u, 8u, &tinyEof) == 0u && !tinyEof);
+    assert(computeChunkSize(0u, UINT32_MAX, nullptr) == kMaxPayloadBytes - kHeaderBytes);
+    uint8_t failed[12]{};
+    buildPayloadHeader(failed, 1, false, 37, 19, true);
+    assert(failed[0] == kHeaderBytes && failed[1] == 0xcfu);
 
     printf("PASS sheng_uvc_host\n");
     return 0;

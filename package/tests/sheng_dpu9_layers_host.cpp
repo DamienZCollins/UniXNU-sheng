@@ -65,10 +65,13 @@ struct Registry {
     uint64_t count() const { return dictionaries.at("IOMFBNumLayers").values.at("MaxNumLayers"); }
     void checkFallback() const {
         assert(count()==1 && dictionaries.at("IOMFBNumLayers").values.at("FullFrameRequired")==1);
-        for (const auto key : {"CursorPlane","IOMFBSupportsGPLite","IOMFBDisableFlip",
+        for (const auto key : {"CursorPlane","IOMFBSupportsGPLite",
                                "IOMFBYUVSupportKey","IOMFBCompressionSupport"})
             assert(!flags.count(key));
-        assert(!dictionaries.at("IOMFBScalingLimits").values.count("YUVLayer_MaxScale"));
+        assert(flags.at("IOMFBDisableFlip"));
+        for (const auto key : {"RGBLayer_MinScaleFraction","RGBLayer_MaxScale",
+                               "YUVLayer_MinScaleFraction","YUVLayer_MaxScale"})
+            assert(dictionaries.at("IOMFBScalingLimits").values.at(key)==1);
         assert(!dictionaries.at("IOMFBMaxSrcPixels").values.count("IOMFBCompressionSupport"));
     }
 };
@@ -90,6 +93,8 @@ int main() {
     assert(d.count()==4 && d.flags.at("CursorPlane")==3 && d.flags.at("IOMFBSupportsGPLite"));
     assert(d.flags.at("IOMFBYUVSupportKey") && !d.flags.at("IOMFBYUV420UnSupported"));
     assert(d.dictionaries.at("IOMFBScalingLimits").values.at("YUVLayer_MaxScale")==4);
+    assert(d.dictionaries.at("IOMFBScalingLimits").values.at("RGBLayer_MaxScale")==4);
+    assert(d.flags.at("IOMFBDisableFlip"));
     assert(d.last=="IOMFBNumLayers");
     planar=false;
     d.publishInitialLayerProperties();

@@ -157,6 +157,13 @@ int main(void) {
     reset();set(XM(100),2);stuck=1;CHECK(!cs35_halo_boot(&io,&stock,0,&runtime));stopped();
     reset();play();set(0x2bc1000,0);CHECK(!cs35_halo_output(&io,&runtime));stopped();
     reset();play();set(CS35_IRQ1_EINT_1,CS35_EINT1_ERRORS);CHECK(!cs35_halo_output(&io,&runtime));stopped();
+    for(unsigned bit=0;bit<32;++bit) {
+        if(!(CS35_EINT1_ERRORS & (1u<<bit)))continue;
+        reset();output();set(CS35_IRQ1_EINT_1,1u<<bit);
+        CHECK(!cs35_halo_check(&io,&runtime));stopped();
+        CHECK(runtime.phase==Cs35HaloPoisoned && runtime.fault_phase==Cs35HaloAudible);
+        CHECK(runtime.fault_io==1 && runtime.fault_reg==CS35_IRQ1_EINT_1 && runtime.fault_value==(1u<<bit));
+    }
     for(unsigned i=0;i<4;++i){reset();output();set(0x2b805c0+8*i,1);CHECK(!cs35_halo_check(&io,&runtime));stopped();}
     reset();play();set(0x10018,0x40);CHECK(!cs35_halo_output(&io,&runtime));stopped();
     reset();boot();bad_audio=1;CHECK(!cs35_halo_play(&io,&runtime));stopped();

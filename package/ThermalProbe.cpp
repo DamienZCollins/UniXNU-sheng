@@ -26,6 +26,7 @@
 //     busiest CPU was at least 90 % busy and it ran under 80 % of its vote, against the busy samples where it did not.
 // The mainline device tree's trip points for comparison: CPU cores 90 and 95 degrees (passive) and 110 (critical), GPU 85, 90, 110.
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
 #include <kern/thread.h>
@@ -54,14 +55,17 @@ volatile int32_t native_thermal_limit[3][8];
 // Idle time of a CPU since boot in mach units (the kernel helper the governor uses).
 uint64_t sheng_cpu_idle_mach(int cpu) __attribute__((weak_import));
 extern volatile uint32_t sheng_system_sleeping __attribute__((weak_import));
+extern volatile int32_t sheng_sleep_stats[8] __attribute__((weak_import));
 extern volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
 extern volatile uint32_t native_external_display_active __attribute__((weak_import));
 extern volatile uint32_t sheng_thermal_pressure_level __attribute__((weak_import));
+extern volatile int32_t native_thermal_level_state __attribute__((weak_import));
 void sheng_thermal_level_tick(void) __attribute__((weak_import));
 void sheng_thermal_probe(void);
 void sheng_thermal_sample(void);
 unsigned sheng_thermal_row(unsigned index, char *row, unsigned size);
 bool sheng_thermal_boost_snapshot(ShengThermalBoostSnapshot *out);
+bool sheng_thermal_group_snapshot(ShengThermalGroupSnapshot *out);
 }
 
 namespace {
@@ -96,8 +100,9 @@ bool mapWindow(Window &w, uint64_t base) {
 }
 uint32_t rd(const Window &w, uint32_t reg) {return w.va[reg / 4];}
 
-void sampleTemperatures() {
+uint32_t sampleTemperatures() {
     int32_t mc[THERMAL_CONTROLLERS][THERMAL_SENSORS];
+    uint32_t partial = 0;
     for (unsigned c = 0; c < THERMAL_CONTROLLERS; ++c) {
         uint32_t upper = 0, critical = 0;
         for (unsigned s = 0; s < THERMAL_SENSORS; ++s) {
@@ -109,6 +114,7 @@ void sampleTemperatures() {
             while (!(status[reads++] & THERMAL_STATUS_VALID) && reads < THERMAL_READ_TRIES);
             int32_t value = THERMAL_NONE;
             if (thermal_pick(status, reads, &value)) mc[c][s] = value;
+            else partial |= THERMAL_PARTIAL_GROUP(thermal_group_of[c][s]);
             native_thermal_mc[c][s] = mc[c][s];
             // threshold bits of the last word read: bit 2 upper, bits 3 and 4 critical and max
             const uint32_t flags = (status[reads - 1] >> THERMAL_STATUS_FLAGS_SHIFT) & THERMAL_STATUS_FLAGS_MASK;
@@ -123,6 +129,7 @@ void sampleTemperatures() {
         native_thermal_now[g] = now[g];
         if (now[g] != THERMAL_NONE && (native_thermal_peak[g] == THERMAL_NONE || now[g] > native_thermal_peak[g])) native_thermal_peak[g] = now[g];
     }
+    return partial;
 }
 
 // The busiest CPU of each domain over the time since the last sample, in per mille; false when there is no interval to measure over.
@@ -184,6 +191,8 @@ void sampleDomains() {
 IOLock *gBoostLock = nullptr;
 IOLock *gBoostSnapLock = nullptr; // Release-published after gBoostLock is initialized and the first sample is published.
 ShengThermalBoostSnapshot gBoostSnap = {};
+ShengThermalGroupSnapshot gGroupSnap = {};
+uint64_t gLastEpoch;
 
 uint32_t readPanelOff() {
     const uint32_t internalOff =
@@ -197,16 +206,34 @@ uint32_t readSleeping() {
     return (&sheng_system_sleeping && __atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE) != 0) ? 1u : 0u;
 }
 
-void publishBoostSnapshot(uint32_t sampleCount) {
-    if (!gBoostLock) return;
+// WillSleep also covers a cancelled transition. The physical sleep count covers
+// a dark re-sleep without WillSleep, including a complete cycle between polls.
+uint64_t sleepEpoch() {
+    if (!&sheng_sleep_stats) return 0;
+    const uint32_t will = (uint32_t)__atomic_load_n(&sheng_sleep_stats[6], __ATOMIC_ACQUIRE);
+    const uint32_t slept = (uint32_t)__atomic_load_n(&sheng_sleep_stats[1], __ATOMIC_ACQUIRE);
+    return ((uint64_t)will << 32) | slept;
+}
+
+void publishBoostSnapshot(uint32_t sampleCount, uint32_t partial, uint64_t epoch) {
     uint64_t doneNs = 0;
     absolutetime_to_nanoseconds(mach_absolute_time(), &doneNs);
     const uint32_t effPeriodMs = gPeriodMs ? thermal_sampler_period_ms(gPeriodMs, 0u, readPanelOff()) : 0u;
-    IOLockLock(gBoostLock);
+    if (gBoostLock) IOLockLock(gBoostLock);
+    gGroupSnap.sample_ns = doneNs;
+    gGroupSnap.sleep_epoch = epoch;
+    gGroupSnap.sample_count = sampleCount;
+    gGroupSnap.partial = partial;
+    for (unsigned g = 0; g < THERMAL_GROUPS; ++g) gGroupSnap.groups[g] = native_thermal_now[g];
     gBoostSnap.sample_ns = doneNs;
     gBoostSnap.period_ms = effPeriodMs;
     gBoostSnap.sample_count = sampleCount;
-    gBoostSnap.over_any = (native_thermal_over[0] | native_thermal_over[1] | native_thermal_over[2]) != 0 ? 1u : 0u;
+    gBoostSnap.over_any = partial & (THERMAL_PARTIAL_GROUP(THERMAL_GROUP_CPU_D0) |
+                                     THERMAL_PARTIAL_GROUP(THERMAL_GROUP_CPU_D1) |
+                                     THERMAL_PARTIAL_GROUP(THERMAL_GROUP_CPU_D2) |
+                                     THERMAL_PARTIAL_GROUP(THERMAL_GROUP_GPU));
+    if (native_thermal_over[0] | native_thermal_over[1] | native_thermal_over[2])
+        gBoostSnap.over_any |= THERMAL_SNAPSHOT_OVER;
     for (unsigned d = 0; d < 3; ++d) {
         gBoostSnap.cpu_mc[d] = native_thermal_now[THERMAL_GROUP_CPU_D0 + d];
         gBoostSnap.lmh_pending[d] = native_thermal_lmh[d][7];
@@ -215,7 +242,7 @@ void publishBoostSnapshot(uint32_t sampleCount) {
     gBoostSnap.mem_mc = native_thermal_mc[1][9];
     gBoostSnap.pressure_level = &sheng_thermal_pressure_level
         ? __atomic_load_n(&sheng_thermal_pressure_level, __ATOMIC_ACQUIRE) : 0u;
-    IOLockUnlock(gBoostLock);
+    if (gBoostLock) IOLockUnlock(gBoostLock);
 }
 
 void samplerThread(void *, wait_result_t) {
@@ -232,10 +259,8 @@ void samplerThread(void *, wait_result_t) {
         }
         if (wasSleeping) {
             wasSleeping = false;
-            gLastAbs = 0;
             tickAccumMs = 500u;
-        }
-        IOSleep(period);
+        } else IOSleep(period);
         if (readSleeping()) {
             wasSleeping = true;
             continue;
@@ -252,25 +277,93 @@ void samplerThread(void *, wait_result_t) {
 }  // namespace
 
 extern "C" bool sheng_thermal_boost_snapshot(ShengThermalBoostSnapshot *out) {
-    if (!out) return false;
+    if (!out || readSleeping()) return false;
     IOLock *lock = __atomic_load_n(&gBoostSnapLock, __ATOMIC_ACQUIRE);
     if (!lock) return false;
     IOLockLock(lock);
     const ShengThermalBoostSnapshot copy = gBoostSnap;
+    const uint64_t epoch = gGroupSnap.sleep_epoch;
     IOLockUnlock(lock);
-    if (copy.sample_count == 0 || copy.sample_ns == 0) return false;
+    if (!copy.sample_count || !copy.sample_ns || readSleeping() || epoch != sleepEpoch()) return false;
+    *out = copy;
+    if (&native_thermal_level_state && __atomic_load_n(&native_thermal_level_state, __ATOMIC_ACQUIRE) < 0) {
+        // A failed pressure service cannot establish cooling, though a
+        // surviving high reading must still be able to tighten a limit.
+        for (unsigned d=0; d<3; ++d) out->over_any |= THERMAL_PARTIAL_GROUP(THERMAL_GROUP_CPU_D0+d);
+        out->over_any |= THERMAL_PARTIAL_GROUP(THERMAL_GROUP_GPU);
+    }
+    if (&sheng_thermal_pressure_level) {
+        const uint32_t live = __atomic_load_n(&sheng_thermal_pressure_level, __ATOMIC_ACQUIRE);
+        if (live > out->pressure_level) out->pressure_level = live;
+    }
+    return true;
+}
+
+// Cached observations only. A UI read must never wake hardware or extend
+// the expiry of a sample. Never present a partial group as a cool die.
+extern "C" size_t sheng_thermal_summary(char *line, size_t cap) {
+    if (!line || !cap) return 0;
+    line[0] = 0;
+    if (!&native_thermal_level_state || !&sheng_thermal_pressure_level ||
+        __atomic_load_n(&native_thermal_level_state,__ATOMIC_ACQUIRE) != 1) return 0;
+    ShengThermalBoostSnapshot s = {};
+    if (!sheng_thermal_boost_snapshot(&s) || !s.period_ms || s.period_ms > 1000u ||
+        s.pressure_level > 4u) return 0;
+    uint64_t now = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &now);
+    const uint64_t threePeriods = (uint64_t)s.period_ms * 3000000ull;
+    const uint64_t allowed = threePeriods > 1000000000ull ? threePeriods : 1000000000ull;
+    if (now < s.sample_ns || now - s.sample_ns > allowed) return 0;
+    int32_t cpu = s.cpu_mc[0];
+    bool cpuValid = true;
+    for (unsigned i=0; i<3; ++i) {
+        if (s.cpu_mc[i] == THERMAL_NONE ||
+            (s.over_any & THERMAL_PARTIAL_GROUP(THERMAL_GROUP_CPU_D0 + i))) cpuValid = false;
+        if (s.cpu_mc[i] > cpu) cpu = s.cpu_mc[i];
+    }
+    const bool gpuValid = s.gpu_mc != THERMAL_NONE && !(s.over_any & THERMAL_PARTIAL_GROUP(THERMAL_GROUP_GPU));
+    const int n = snprintf(line, cap,
+        "version=1 age_ms=%u cpu_mc=%d gpu_mc=%d mem_mc=%d pressure=%u over=%u",
+        (unsigned)((now - s.sample_ns) / 1000000ull), cpuValid ? cpu : THERMAL_NONE,
+        gpuValid ? s.gpu_mc : THERMAL_NONE, s.mem_mc, s.pressure_level, s.over_any & THERMAL_SNAPSHOT_OVER);
+    if (n <= 0 || (size_t)n >= cap) { line[0] = 0; return 0; }
+    return (size_t)n;
+}
+
+extern "C" bool sheng_thermal_group_snapshot(ShengThermalGroupSnapshot *out) {
+    if (!out || readSleeping()) return false;
+    IOLock *lock = __atomic_load_n(&gBoostSnapLock, __ATOMIC_ACQUIRE);
+    // Keep pressure reporting available even if the optional boost lock failed.
+    if (lock) IOLockLock(lock);
+    else if (__atomic_test_and_set(&gBusy, __ATOMIC_ACQUIRE)) return false;
+    const ShengThermalGroupSnapshot copy = gGroupSnap;
+    if (lock) IOLockUnlock(lock);
+    else __atomic_clear(&gBusy, __ATOMIC_RELEASE);
+    if (!copy.sample_count || !copy.sample_ns || readSleeping() || copy.sleep_epoch != sleepEpoch()) return false;
     *out = copy;
     return true;
 }
 
 extern "C" void sheng_thermal_sample(void) {
     if (!gReady || readSleeping() || __atomic_test_and_set(&gBusy, __ATOMIC_ACQUIRE)) return;
-    sampleTemperatures();
+    const uint64_t epoch = sleepEpoch();
+    if (readSleeping()) {
+        __atomic_clear(&gBusy, __ATOMIC_RELEASE);
+        return;
+    }
+    if (epoch != gLastEpoch) gLastAbs = 0;
+    gLastEpoch = epoch;
+    const uint32_t partial = sampleTemperatures();
+    if (readSleeping() || epoch != sleepEpoch()) {
+        __atomic_clear(&gBusy, __ATOMIC_RELEASE);
+        return;
+    }
     sampleDomains();
-    const uint32_t count = native_thermal_info[1] + 1;
+    uint32_t count = native_thermal_info[1] + 1u;
+    if (!count) count = 1u;
     native_thermal_info[1] = count;
     native_thermal_info[0] = 2;
-    publishBoostSnapshot(count);
+    publishBoostSnapshot(count, partial, epoch);
     __atomic_clear(&gBusy, __ATOMIC_RELEASE);
 }
 

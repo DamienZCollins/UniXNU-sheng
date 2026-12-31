@@ -13,6 +13,7 @@
 #include "ShengStockFallbackEq.h"
 #include "ShengAudioOob.h"
 #include "ShengAudioAbi.h"
+#include "ShengAudioRoute.h"
 static unsigned checks;
 #define CHECK(v) do {++checks;if(!(v)){std::fprintf(stderr,"FAIL %d: %s\n",__LINE__,#v);std::exit(1);}} while(0)
 #define IOLog(...) ((void)0)
@@ -34,7 +35,7 @@ static uint64_t mach_absolute_time(){return clockMs*1000000;}
 static void nanoseconds_to_absolutetime(uint64_t n,uint64_t *v){*v=n;}
 static void cacheClean(const void *,size_t){}
 static void syncPlayback(){}
-static void syncCapture(){}
+static int64_t gBaseCapture;
 static void notePeak(const int16_t *,uint32_t,uint32_t){}
 static int32_t native_audio_stats[16],native_mic_capture[8],native_audio_sync[5];
 static uint32_t native_audio_amps[6][4];
@@ -42,14 +43,28 @@ static unsigned ampCalls,ampDown,statusReads,loads,starts,plays,outputs,mutes,pa
 static int ampFailure,loadFailure,phaseFailure,shutdownFailure;
 static bool autoProgress,injectLate,dropDsp,seedUserRing;
 static int commandFailure,sendFailure,stockFailure,exchangeFailure,policyFault;
+static size_t cancelInputAt;
 static unsigned stockCalls;
 static uint32_t gpioValue;
 static bool gpioFailure,busFailure;
 static unsigned identityFailure;
 static std::vector<std::string> events;
 static void IOSleep(uint32_t ms){clockMs+=ms;}
-static uint32_t rd32(uintptr_t,uint32_t){return gpioFailure?0:gpioValue;}
-static void wr32(uintptr_t,uint32_t,uint32_t v){gpioValue=v;}
+static uint32_t txControl, angle;
+static bool txStuck;
+static uint32_t rd32(uintptr_t base,uint32_t reg){
+    if(base==2)return reg==0x400?txControl:0;
+    return gpioFailure?0:gpioValue;
+}
+static void wr32(uintptr_t base,uint32_t reg,uint32_t v){
+    if(base==2){if(reg==0x400 && !txStuck)txControl=v;return;}
+    if(base==1)gpioValue=v;
+}
+#if XNU_TARGET_OS_OSX
+static uint32_t sheng_display_rotation(){return angle;}
+static bool swrUpdate(uint8_t,uint16_t,uint8_t,uint8_t){return true;}
+static bool swrWrite(uint8_t,uint16_t,uint8_t){return true;}
+#endif
 static bool setupBus(unsigned){return !busFailure;}
 static int haloRead(void *,uint32_t,uint8_t *,uint32_t){return 0;}
 static int haloWrite(void *,uint32_t,const uint8_t *,uint32_t){return 0;}
@@ -74,6 +89,9 @@ static struct {
     ArOobLease configuration;
     Cs35HaloRuntime ampRuntime[CS35_AMPS];
     ShengFbEqState legacyEq;
+    uint32_t sleepRequested,stereoMix;
+    struct {uintptr_t va;} micTx;
+    ShengMicGate micGate;
 } gAudio;
 static ShengStockAudio descriptor;
 #define native_stock_audio descriptor
@@ -151,6 +169,7 @@ static void stockFault(uint32_t, int = -1) {}
 static bool record(uint32_t n,const uint8_t *b,uint32_t opcode){
     GprPacket p={};CHECK(gpr_decode(b,n,&p)==GprOk && p.opcode==opcode);
     commands.push_back({opcode,std::vector<uint8_t>(b,b+n)});events.push_back("cmd"+std::to_string(opcode));
+    if(commands.size()==cancelInputAt)gAudio.want&=~ShengAudioInputRunning;
     if(injectLate && opcode==AR_OP_GRAPH_STOP){ArAnswer late=completion(gAudio.playback,0);size_t before=sends.size();handle(late);CHECK(sends.size()==before);}
     return p.token && int(commands.size())!=commandFailure;
 }
@@ -187,6 +206,7 @@ static void reset(bool stock=false){
     native_audio_stats[6]=63;gAudio.up=1;gAudio.handle=7;gAudio.captureHandle=9;gAudio.dspAddr=0x1d0000000ULL;
     gAudio.bufferVa=dma;gAudio.out=playbackRing;gAudio.in=captureRing;gAudio.ctl=&control;gAudio.micReady=true;gAudio.micHardwareReady=true;gAudio.micGraphMask=3;
     gAudio.ampReset=1;gAudio.serving=1;clockMs=100;commands.clear();sends.clear();events.clear();
+    gAudio.micTx.va=2;txControl=0x34;txStuck=false;angle=0;gAudio.want=ShengAudioInputRunning;cancelInputAt=0;
     gAudio.periodFrames=kPeriodFrames;gAudio.periodBytes=kPeriodBytes;gAudio.capBytes=kCapBytes;gAudio.inFlightMax=kInFlight;
     ampCalls=ampDown=statusReads=loads=starts=plays=outputs=mutes=pauses=health=shutdowns=stockCalls=0;
     ampFailure=loadFailure=phaseFailure=shutdownFailure=commandFailure=sendFailure=stockFailure=-1;exchangeFailure=policyFault=0;
@@ -212,6 +232,10 @@ int main(){
     for(int step=1;step<=4;++step){reset();commandFailure=step;startOutput();CHECK(!gAudio.running && !gAudio.playback.active && ampDown==1);}
     reset();sendFailure=3;startOutput();CHECK(!gAudio.running && !gAudio.playback.pending);
     reset();startOutput();commandFailure=int(commands.size())+1;stopOutput();CHECK(gAudio.outputBlocked && gAudio.playback.poisoned);
+    reset();startOutput();native_audio_stats[8]=1<<3;gAudio.done=gAudio.first+9;
+    handle(completion(gAudio.playback,0));
+    CHECK(gAudio.outputFault && gAudio.outputBlocked && statusReads==1 && sends.size()==4);
+    stopOutput();clockMs+=5000;startOutput();CHECK(!gAudio.running && !gAudio.playback.active);
     reset();startInput();CHECK(gAudio.capturing && gAudio.capInFlight==4);a=completion(gAudio.capture,0);a.offset=4;a.data_bytes=8;
     for(unsigned i=0;i<4;++i)reinterpret_cast<int16_t*>(dma+kCapOffset+4)[i]=int16_t(20+i);
     uint64_t pos=gAudio.capPos;handle(a);CHECK(gAudio.capPos==pos+4 && captureRing[pos%kRingFrames]==20);
@@ -273,8 +297,9 @@ int main(){
     clockMs+=5000;unsigned beforeLoads=loads;CHECK(recoverStockInput());CHECK(gAudio.handle==7 && gAudio.micReady && !gAudio.inputBlocked && loads==beforeLoads);
     for(int step=1;step<=5;++step){reset(true);gAudio.inputBlocked=true;commandFailure=step;CHECK(!recoverStockInput() && gAudio.inputBlocked && gAudio.captureHandle==9);}
     reset(true);gAudio.inputBlocked=true;gAudio.inputRecoveryAttempts=3;CHECK(!recoverStockInput() && commands.empty());
-    for(int step=1;step<=8;++step){reset();commandFailure=step;CHECK(!openMicGraphs() && !gAudio.micReady);CHECK(commands.back().opcode==AR_OP_GRAPH_CLOSE);}
-    reset();CHECK(openMicGraphs() && commands.size()==8 && gAudio.micGraphMask==3);CHECK(closeMicGraphs(true,true,true) && !gAudio.micGraphMask);
+    constexpr int openCommands=XNU_TARGET_OS_OSX?4:8;
+    for(int step=1;step<=openCommands;++step){reset();commandFailure=step;CHECK(!openMicGraphs() && !gAudio.micReady);CHECK(commands.back().opcode==AR_OP_GRAPH_CLOSE);}
+    reset();CHECK(openMicGraphs() && commands.size()==openCommands && gAudio.micGraphMask==3);CHECK(closeMicGraphs(true,true,true) && !gAudio.micGraphMask);
     reset();gAudio.token=UINT32_MAX-1;CHECK(nextToken()==UINT32_MAX);CHECK(!nextToken() && gAudio.token==UINT32_MAX);
     // Hardware mute/unmute on stock route: CS35L43 mutes & unmutes cleanly without dropping stream, and starting muted skips outputStockAmps.
     reset(true);stage();start();autoProgress=false;CHECK(gAudio.running && !gAudio.hwMuted && outputs==6);
@@ -301,5 +326,81 @@ int main(){
     reset(true);stage();sheng_audio_mic_active=0;micEdgeCalls=0;
     startInput();CHECK(gAudio.capturing && sheng_audio_mic_active==1 && micEdgeCalls==1);
     stopInput();CHECK(!gAudio.capturing && sheng_audio_mic_active==0 && micEdgeCalls==2);
+    // A confirmed EINT1 hard fault on any amp forbids automatic reset and re-enable.
+    for(unsigned i=0;i<6;++i){
+        reset(true);stage();start();autoProgress=false;
+        auto &r=gAudio.ampRuntime[i];r.fault_reg=CS35_IRQ1_EINT_1;r.fault_value=CS35_EINT1_ERRORS;r.fault_io=1;
+        phaseFailure=(int)i+1;CHECK(!checkStockAmps());stopOutput();clockMs+=10000;
+        const size_t before=commands.size();
+        CHECK(gAudio.outputBlocked && !recoverStockOutput() && !gAudio.recoveryAttempts && commands.size()==before);
+        CHECK(!(control.state&ShengAudioOutputReady));
+        r.fault_io=2;phaseFailure=-1;CHECK(recoverStockOutput());
+    }
+#if XNU_TARGET_OS_OSX
+    // Production WCD setup must stop at OPEN/SET_CFG without submitting a capture buffer.
+    reset(true);gAudio.want=0;gAudio.micGraphMask=0;gAudio.micHardwareReady=gAudio.micReady=false;
+    CHECK(micStream(1,2,3) && gAudio.micReady && gAudio.micHardwareReady && commands.size()==4);
+    for(const auto &cmd:commands)CHECK(cmd.opcode==AR_OP_GRAPH_OPEN || cmd.opcode==AR_OP_SET_CFG);
+    CHECK(txControl==0x34 && native_mic_capture[0]==5 && !native_mic_capture[3] && sends.empty());
+    startInput();CHECK(!gAudio.capturing && commands.size()==4);
+    gAudio.want=ShengAudioInputRunning;gAudio.sleepRequested=1;startInput();CHECK(!gAudio.capturing && sends.empty());
+    gAudio.sleepRequested=0;startInput();CHECK(gAudio.capturing && txControl==0x24 && sends.size()==4);
+    // Stop must discard late DMA samples, immediately wipe the ring and allow prompt restart.
+    gAudio.want=0;captureRing[45]=222;size_t queued=sends.size();handle(completion(gAudio.capture,0));
+    CHECK(sends.size()==queued && !gAudio.capDone);stopInput();
+    CHECK(!control.in_written && !(control.state&ShengAudioInputRunning) && txControl==0x34);
+    for(auto sample:captureRing)CHECK(!sample);
+    gAudio.want=ShengAudioInputRunning;startInput();CHECK(gAudio.capturing && txControl==0x24);
+    // A stale circular region cannot fill an interval skipped by clock resync.
+    gAudio.periodFrames=96;gAudio.capDone=settlePeriods()+1;gAudio.capPos=kRingFrames-3;
+    gBaseCapture=(int64_t)framesNow()-(int64_t)gAudio.capPos-500;
+    for(auto &sample:captureRing)sample=77;
+    syncCapture();CHECK(gAudio.capPos==kRingFrames+497 && captureRing[497]==77);
+    for(unsigned i=0;i<500;++i)CHECK(!captureRing[(kRingFrames-3+i)%kRingFrames]);
+    stopInput();
+    // Each partial PREPARE/START, missing read or stuck mute bit must leave the TX path muted.
+    for(int step=1;step<=6;++step){
+        reset(true);if(step<=4)commandFailure=step;else if(step==5)sendFailure=2;else txStuck=true;
+        startInput();CHECK(!gAudio.capturing && !(control.state&ShengAudioInputRunning) && txControl==0x34);
+        CHECK(!gAudio.capture.pending && !control.in_written);
+    }
+    for(unsigned step=1;step<=4;++step){
+        reset(true);cancelInputAt=step;startInput();
+        CHECK(!gAudio.capturing && txControl==0x34 && sends.empty() && !gAudio.inputBlocked && !gAudio.inputRetry);
+        gAudio.want=ShengAudioInputRunning;startInput();CHECK(gAudio.capturing);stopInput();
+    }
+    // 2 ms periods use 192-byte mono slots. Raw input is unchanged. The gate
+    // reduces low-level background sound only after the user selects it.
+    reset(true);gAudio.periodFrames=96;gAudio.capBytes=192;gAudio.inFlightMax=2;startInput();
+    for(unsigned n=0;n<60;++n){
+        const unsigned slot=n%kCapSlots;
+        CHECK(gAudio.capture.slot[slot].active);
+        const auto done=completion(gAudio.capture,slot);
+        for(unsigned i=0;i<96;++i)reinterpret_cast<int16_t*>(dma+kCapOffset+slot*gAudio.capBytes)[i]=80;
+        handle(done);
+        if(!n){CHECK(captureRing[control.in_written-1]==80);control.state|=ShengAudioMicGate;}
+    }
+    CHECK(captureRing[control.in_written-1]==20);stopInput();
+    // Exercise the actual post-mix path and its crossfade through DSP submission.
+    reset(true);stage();angle=180;start();autoProgress=false;CHECK(gAudio.stereoMix==960);
+    for(unsigned frame=0;frame<kRingFrames;++frame){playbackRing[2*frame]=1400;playbackRing[2*frame+1]=-600;}
+    auto nextPeriod=[](){
+        unsigned live=0;while(live<kSlots && !gAudio.playback.slot[live].active)++live;
+        CHECK(live<kSlots);
+        const size_t count=sends.size();
+        handle(completion(gAudio.playback,live));
+        GprPacket p={};
+        CHECK(sends.size()==count+1 && gpr_decode(sends.back().wire.data(),sends.back().wire.size(),&p)==GprOk);
+        const uint32_t offset=ar_oob_word(p.payload)-uint32_t(gAudio.dspAddr);
+        CHECK(offset+kPeriodBytes<=kCapOffset);
+        return reinterpret_cast<const int16_t*>(dma+offset);
+    };
+    const auto *pcm=nextPeriod();
+    CHECK(pcm[0]==-600 && pcm[1]==1400);
+    angle=90;pcm=nextPeriod();
+    CHECK(pcm[0]<-590 && pcm[1]>1390 && pcm[958]==400 && pcm[959]==400);
+    angle=0;pcm=nextPeriod();
+    CHECK(pcm[958]==1400 && pcm[959]==-600);
+#endif
     std::printf("PASS audio lifecycle: %u checks\n",checks);
 }

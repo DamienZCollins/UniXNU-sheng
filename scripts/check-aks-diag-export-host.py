@@ -275,6 +275,7 @@ int native_aks_soft_screen_lock(void);
 uint32_t native_aks_caller_uid(void);
 int native_aks_caller_is_lastatus(void);
 void native_aks_opened(void);
+void native_aks_store_snapshot(uint32_t out[4]);
 void native_aks_call(uint32_t selector, int32_t result);
 void native_aks_call_detail(uint32_t selector, uint32_t scalar_in_count, uint64_t scalar_in0, int32_t result);
 }
@@ -373,6 +374,10 @@ int main() {
     assert(native_aks_ring[3].selector == 160 && native_aks_ring[3].in_count == 0);
     assert(native_aks_ring[4].selector == 1000 && native_aks_ring[4].in0_i32 == -501);
     assert(strstr(boot_progress_ext[0], "AKS opens=1 calls=45") == boot_progress_ext[0]);
+    for (size_t i = strlen("AKS opens=1 calls=45"); i < 47; ++i) assert(boot_progress_ext[0][i] == ' ');
+    uint32_t store[4] = {};
+    native_aks_store_snapshot(store);
+    assert(store[0] == 0 && store[1] == 2 && store[2] == 6 && store[3] == 0);
     assert(strstr(boot_progress_ext[1], "17:3e") != nullptr);
     return 0;
 }

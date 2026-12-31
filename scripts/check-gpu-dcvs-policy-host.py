@@ -300,3 +300,13 @@ with tempfile.TemporaryDirectory() as tmp:
     subprocess.run(COMMON + ["-I", str(PACKAGE), str(ext_src), "-o", str(ext_exe)], check=True)
     subprocess.run([str(ext_exe)], check=True)
 
+    probe = (PACKAGE / "GpuPowerProbe.cpp").read_text()
+    constants = probe[probe.index("constexpr uint32_t kGpuMHz[9]"):probe.index("\n", probe.index("constexpr unsigned kGpuKeep ="))]
+    start = probe.index("void gpuDcvsThread(void *, wait_result_t) {")
+    worker = probe[start:probe.index("void startGpuDcvs() {", start)]
+    (tmp_path / "gpu_worker.inc").write_text(constants + "\n" + worker)
+    loop_exe = tmp_path / "gpu_dcvs_loop_host"
+    subprocess.run(COMMON + ["-I", str(tmp_path),
+                             str(PACKAGE / "tests/gpu_dcvs_loop_host.cpp"), "-o", str(loop_exe)], check=True)
+    subprocess.run([str(loop_exe)], check=True)
+

@@ -11,7 +11,7 @@
 //      for audio-tone-ms (default 1500), attenuated by audio-atten dB (default 30)
 // Then the thread serves the plug-in: on start it powers the amplifiers up, prepares and starts both graphs and queues periods
 // at the DSP, each copied from the shared playback ring (ShengAudioAbi.h) as the previous one returns; on stop it stops
-// the graphs and powers the amplifiers down. Once the microphone test passed, input requests start and stop the capture graphs the same
+// the graphs and powers the amplifiers down. Once the microphone path is configured, input requests start and stop the capture graphs the same
 // way, and each returned capture period is copied into the shared capture ring. Waiting happens only on this thread: the DSP thread's
 // callbacks copy each answer into a ring and wake it.
 #include <IOKit/IOLib.h>
@@ -39,6 +39,10 @@ extern "C" {
 #include "SmmuBypass.h"
 #include "QcomRpmh.h"
 #include "ShengAudioAbi.h"
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+#include "ShengAudioRoute.h"
+#include "ShengRotation.h"
+#endif
 #if defined(SHENG_NATIVE_IOA2_AUDIO) && SHENG_NATIVE_IOA2_AUDIO && !(defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX)
 #include "NativeIOA2Audio.h"
 #endif
@@ -202,7 +206,12 @@ struct Audio {
     uint64_t next, done, first;        // playback periods: next to send, returned so far, the first of this run (all absolute)
     uint64_t stopAsked;                // ms when the plug-in stopped output; the path stays up kKeepMs longer
     uint32_t inFlight;
-    // Capture for the plug-in's input stream, once the microphone test passed: periods read from the DSP land in the capture ring at
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    Region micTx;
+    ShengMicGate micGate;
+    uint32_t stereoMix;
+#endif
+    // Capture for the plug-in's input stream: periods read from the DSP land in the capture ring at
     // capPos, which advances by the frames each one carries (both directions share one clock); syncCapture moves it when the DSP's clock
     // drifts from the host's.
     int16_t *in;
@@ -343,7 +352,8 @@ bool send(const uint8_t *packet, uint32_t length) {
 // ([audio-sync] passed=). Dropping them (until i537) left inFlight / capInFlight counting buffers the DSP had returned, so every graph
 // command during playback or capture shrank the DSP's queue until the stream starved: the stutter of playback and recordings.
 void handle(const ArAnswer &a);
-bool exchange(uint32_t length, const uint8_t *packet, uint32_t opcode, ArAnswer &a, bool *answered = nullptr) {
+bool exchange(uint32_t length, const uint8_t *packet, uint32_t opcode, ArAnswer &a, bool *answered = nullptr,
+              uint32_t waitMs = 2000, volatile int32_t &status = native_audio_stats[1]) {
     if (answered) *answered = false;
     const uint32_t response = opcode == AR_OP_MEM_MAP ? AR_OP_MEM_MAP_DONE :
         opcode == AR_OP_PRM_REQUEST ? AR_OP_PRM_REQUEST_DONE : opcode == AR_OP_PRM_RELEASE ? AR_OP_PRM_RELEASE_DONE :
@@ -352,18 +362,18 @@ bool exchange(uint32_t length, const uint8_t *packet, uint32_t opcode, ArAnswer 
     GprPacket request;
     if (gpr_command_init(&expected, packet, length, response) != GprOk ||
         gpr_decode(packet, length, &request) != GprOk || request.opcode != opcode) {
-        native_audio_stats[1] = -61;
+        status = -61;
         return false;
     }
     if (!send(packet, length)) return false;
-    const uint64_t end = nowMs() + 2000;
+    const uint64_t end = nowMs() + waitMs;
     for (;;) {
         const uint64_t now = nowMs();
         if (now >= end || !nextAnswer(a, (uint32_t)(end - now))) break;
         const int matched = ar_answer_matches(&expected, &a);
         if (matched) {
             if (opcode == AR_OP_PRM_REQUEST || opcode == AR_OP_PRM_RELEASE) native_mic_stats[1] = (int32_t)a.status;
-            native_audio_stats[1] = (int32_t)a.status;
+            status = (int32_t)a.status;
             if (a.status) {if (answered) *answered = true; return false;}
             // A successful basic acknowledgement does not contain a map handle or GET/PRM result.
             if (matched == 2 && response != GPR_OP_BASIC_RESULT) continue;
@@ -379,7 +389,7 @@ bool exchange(uint32_t length, const uint8_t *packet, uint32_t opcode, ArAnswer 
             native_audio_passed = native_audio_passed + 1;
         }
     }
-    native_audio_stats[1] = -60;
+    status = -60;
     return false;
 }
 bool command(uint32_t length, const uint8_t *packet, uint32_t opcode) {
@@ -434,13 +444,14 @@ bool stockCommand(uint32_t opcode, const uint8_t *payload, uint32_t bytes) {
     return ok && ar_oob_response(payload, scratch, bytes);
 }
 
-int queryModuleVersion(uint32_t module, ArModuleVersion &version) {
+int queryModuleVersion(uint32_t module, ArModuleVersion &version, uint32_t waitMs = 2000,
+                       volatile int32_t &status = native_audio_stats[1]) {
     memset(&version, 0, sizeof version);
     uint8_t packet[GPR_MAX_PACKET];
     ArAnswer answer;
     bool answered = false;
     const uint32_t length = ar_amdb_module_version(packet, sizeof packet, kPort, nextToken(), module);
-    if (!exchange(length, packet, AR_OP_GET_CFG, answer, &answered) && !answered) return ArModuleQueryFailed;
+    if (!exchange(length, packet, AR_OP_GET_CFG, answer, &answered, waitMs, status) && !answered) return ArModuleQueryFailed;
     if (answer.opcode == GPR_OP_BASIC_RESULT) {
         version.response_status = answer.status;
         version.response_valid = 1;
@@ -448,6 +459,30 @@ int queryModuleVersion(uint32_t module, ArModuleVersion &version) {
     }
     return ar_amdb_version_result(&answer, module, &version);
 }
+
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+// Only the audio startup thread sends this query. Its in-band reply cannot own a PCM
+// buffer, and a late token cannot complete a subsequent speaker command.
+const char *gDpAudioBootAmdb;
+void probeDpAudioModule(int pcmResult) {
+    unsigned check = 0;
+    if (!PE_parse_boot_argn("dp-audio-check", &check, sizeof check) || check != 1 ||
+        __atomic_load_n(&gDpAudioBootAmdb, __ATOMIC_ACQUIRE)) return;
+    if (pcmResult != ArModulePresent) {
+        __atomic_store_n(&gDpAudioBootAmdb, "skipped", __ATOMIC_RELEASE);
+        return;
+    }
+    ArModuleVersion version;
+    int32_t status = -1; // Keep the optional query out of the speaker/microphone status.
+    const int result = queryModuleVersion(AR_MOD_DISPLAY_PORT_SINK, version, 100, status);
+    const char *state = result == ArModulePresent ? "present" : result == ArModuleAbsent ? "absent" :
+                        result == ArModuleQueryBad ? "invalid" : "failed";
+    __atomic_store_n(&gDpAudioBootAmdb, state, __ATOMIC_RELEASE);
+    IOLog("[audio-dp] mid=0x%x boot-amdb=%s status=%d response=0x%x param=0x%x error=0x%x module-valid=%u raw-present=%u version=%u.%u\n",
+          AR_MOD_DISPLAY_PORT_SINK, state, status, version.response_status, version.parameter_error, version.error_code,
+          version.module_valid, version.is_present, version.major, version.minor);
+}
+#endif
 
 void probeAudioModules() {
     IOLog("[audio-stock] inputs=%u subgraphs=%u firmware-regions=%u activated=0\n",
@@ -465,6 +500,9 @@ void probeAudioModules() {
     IOLog("[audio-dap] mid=0x%x query=%d response=0x%x param=0x%x error=0x%x response-valid=%u param-valid=%u module-valid=%u present=%u version=%u.%u configured=0 enabled=0 phase=before-route-selection generic-effects=retired\n",
         dapModule, dapResult, version.response_status, version.parameter_error, version.error_code,
         version.response_valid, version.parameter_valid, version.module_valid, version.is_present, version.major, version.minor);
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    probeDpAudioModule(result);
+#endif
 }
 
 // One I2C transfer on bus b, waiting by polling (20 us steps, 20 ms per stage of the timeout ladder).
@@ -988,7 +1026,14 @@ void syncCapture() {
     }
     const int64_t limit = driftLimit();
     if (gap - gBaseCapture > limit || gBaseCapture - gap > limit) {
-        gAudio.capPos = (uint64_t)((int64_t)gAudio.capPos + gap - gBaseCapture);
+        const int64_t next = (int64_t)gAudio.capPos + gap - gBaseCapture;
+        // A skipped interval must never expose PCM from one ring turn ago.
+        if (next > (int64_t)gAudio.capPos) {
+            const uint64_t skipped = (uint64_t)next - gAudio.capPos;
+            if (skipped >= kRingFrames) memset(gAudio.in, 0, kRingFrames * sizeof(*gAudio.in));
+            else for (uint64_t i = 0; i < skipped; ++i) gAudio.in[(gAudio.capPos + i) % kRingFrames] = 0;
+        }
+        gAudio.capPos = next > 0 ? (uint64_t)next : 0;
         native_audio_sync[3] = native_audio_sync[3] + 1;
         gAudio.ctl->cap_resyncs = gAudio.ctl->cap_resyncs + 1;
     }
@@ -1022,6 +1067,12 @@ bool submit(uint64_t n) {
         memcpy(dst, gAudio.out + at * kChannels, head * kChannels * 2);
         if (head < pFrames) memcpy(dst + head * kChannels, gAudio.out, (pFrames - head) * kChannels * 2);
     }
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    // Only the built-in speakers see the confirmed panel angle. Apply it once
+    // after all HAL contexts have mixed, before the existing DSP or fallback EQ.
+    if (!gAudio.tone && !gAudio.priming)
+        sheng_audio_rotate(&gAudio.stereoMix, dst, pFrames, sheng_display_rotation());
+#endif
     if (!gAudio.stockGraphs && !gAudio.tone && !gAudio.priming) {
         sheng_fb_eq_process(&gAudio.legacyEq, dst, pFrames);
     }
@@ -1112,6 +1163,9 @@ void startOutput() {
     gAudio.statusRead = false;
     gAudio.running = true;
     gAudio.priming = gAudio.stockGraphs;
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    gAudio.stereoMix = sheng_audio_swap_target(sheng_display_rotation());
+#endif
     gAudio.hwMuted = wantMuted;
     gAudio.outputFault = false;
     gAudio.outputProgress = nowMs();
@@ -1188,9 +1242,30 @@ void syncOutputMute() {
 }
 
 extern "C" {extern volatile int32_t native_mic_capture[8];}
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+bool micRequested() {
+    return (__atomic_load_n(&gAudio.want, __ATOMIC_ACQUIRE) & ShengAudioInputRunning) &&
+           !__atomic_load_n(&gAudio.sleepRequested, __ATOMIC_ACQUIRE);
+}
+// Retain the TX macro mapping. The decimator starts digitally muted. Only the
+// audio owner may change this bit, with an active HAL request and live graphs.
+bool setMicTxMute(bool muted) {
+    const uintptr_t tx = gAudio.micTx.va;
+    if (!tx || !__atomic_load_n(&gAudio.up, __ATOMIC_ACQUIRE)) return false;
+    const uint32_t before = rd32(tx, 0x400);
+    if (before == UINT32_MAX) return false;
+    const uint32_t after = muted ? before | 0x10u : before & ~0x10u;
+    if (after != before) wr32(tx, 0x400, after);
+    const uint32_t actual = rd32(tx, 0x400);
+    return actual != UINT32_MAX && (actual & 0x10u) == (after & 0x10u);
+}
+#endif
 // Asks the DSP to fill capture period n.
 bool askCapture(uint64_t n) {
     (void)n;
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    if (!micRequested()) return false;
+#endif
     uint8_t b[GPR_MAX_PACKET];
     uint32_t slot;
     if (gAudio.token == UINT32_MAX || !ar_stream_reserve(&gAudio.capture, nextToken(), &slot)) return false;
@@ -1198,31 +1273,50 @@ bool askCapture(uint64_t n) {
         ar_stream_cancel(&gAudio.capture, slot); gAudio.inputFault = true; return false;
     }
     gAudio.capInFlight++;
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    if (native_mic_capture[2] < INT32_MAX) native_mic_capture[2] = native_mic_capture[2] + 1;
+#endif
     return true;
 }
 
 void stopInput();
 void startInput() {
     if (gAudio.capturing || !gAudio.micReady || gAudio.inputBlocked || !gAudio.up || nowMs() < gAudio.inputRetry) return;
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    if (!micRequested()) return;
+    gAudio.micGate = {};
+#endif
     uint8_t b[GPR_MAX_PACKET];
     gAudio.capturing = true; // cleanup also covers a partially accepted start
+    gAudio.inputFault = false;
     for (uint32_t sg : kMicUp)
-        if (!command(ar_graph_command(b, sizeof b, kPort, nextToken(), AR_OP_GRAPH_PREPARE, sg), b, AR_OP_GRAPH_PREPARE)) {stopInput(); return;}
+        if (!command(ar_graph_command(b, sizeof b, kPort, nextToken(), AR_OP_GRAPH_PREPARE, sg), b, AR_OP_GRAPH_PREPARE)) {
+            gAudio.inputFault = true; stopInput(); return;
+        }
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    if (!micRequested()) {stopInput(); return;}
+#endif
     for (uint32_t sg : kMicUp)
-        if (!command(ar_graph_command(b, sizeof b, kPort, nextToken(), AR_OP_GRAPH_START, sg), b, AR_OP_GRAPH_START)) {stopInput(); return;}
+        if (!command(ar_graph_command(b, sizeof b, kPort, nextToken(), AR_OP_GRAPH_START, sg), b, AR_OP_GRAPH_START)) {
+            gAudio.inputFault = true; stopInput(); return;
+        }
     ShengAudioControl *c = gAudio.ctl;
     gAudio.capPos = framesNow();
-    c->in_written = gAudio.capPos;
     c->in_frames = 0;
     memset(gAudio.in, 0, kRingFrames * 2);
+    __atomic_store_n(&c->in_written, gAudio.capPos, __ATOMIC_RELEASE);
     gAudio.capNext = gAudio.capDone = 0;
     gAudio.capInFlight = 0;
-    gAudio.inputFault = false;
     gAudio.inputProgress = nowMs();
     if (!ar_stream_begin(&gAudio.capture, gAudio.dspAddr + kCapOffset, gAudio.capBytes, kCapSlots, captureMapHandle(),
-                         kPort, AR_IID_CAP_SHMEM, 1)) {stopInput(); return;}
+                         kPort, AR_IID_CAP_SHMEM, 1)) {gAudio.inputFault = true; stopInput(); return;}
     while (gAudio.capInFlight < gAudio.inFlightMax && askCapture(gAudio.capNext)) gAudio.capNext++;
     if (gAudio.capInFlight != gAudio.inFlightMax) {stopInput(); return;}
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    if (!micRequested()) {stopInput(); return;}
+    if (!setMicTxMute(false)) {gAudio.inputFault = true; stopInput(); return;}
+    native_mic_capture[0] = 6;
+#endif
     __atomic_or_fetch(&c->state, ShengAudioInputRunning, __ATOMIC_ACQ_REL);
     setMicActive(true);
     native_audio_stats[14] = native_audio_stats[14] + (1 << 8);
@@ -1236,6 +1330,14 @@ void stopInput() {
     gAudio.capInFlight = 0;
     uint8_t b[GPR_MAX_PACKET];
     bool stopped = true;
+    __atomic_and_fetch(&gAudio.ctl->state, ~ShengAudioInputRunning, __ATOMIC_ACQ_REL);
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    // Withdraw samples before waiting for graph STOP acknowledgements. Clear
+    // the host ring only. The DSP can still own outstanding read buffers.
+    stopped = setMicTxMute(true);
+    __atomic_store_n(&gAudio.ctl->in_written, 0, __ATOMIC_RELEASE);
+    memset(gAudio.in, 0, kRingFrames * sizeof(*gAudio.in));
+#endif
     for (uint32_t sg : kMicDown)
         if (!command(ar_graph_command(b, sizeof b, kPort, nextToken(), AR_OP_GRAPH_STOP, sg), b, AR_OP_GRAPH_STOP)) stopped = false;
     if (!stopped || (failed && native_stock_audio.available)) {
@@ -1244,8 +1346,7 @@ void stopInput() {
         __atomic_and_fetch(&gAudio.ctl->state, ~ShengAudioInputReady, __ATOMIC_ACQ_REL);
     }
     gAudio.inputFault = false;
-    gAudio.inputRetry = nowMs() + 1000;
-    __atomic_and_fetch(&gAudio.ctl->state, ~ShengAudioInputRunning, __ATOMIC_ACQ_REL);
+    gAudio.inputRetry = !stopped || failed ? nowMs() + 1000 : 0;
     setMicActive(false);
     native_audio_stats[14] = native_audio_stats[14] + (1 << 24);
 }
@@ -1255,12 +1356,21 @@ void stopInput() {
 // the position advances by them. Copying whole periods put a few stale samples into every short one: the clicks of the recordings.
 void captured(const ArAnswer &a, uint32_t slot) {
     if (gAudio.capInFlight) gAudio.capInFlight--;
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    if (!micRequested()) return;
+#endif
     const uint32_t offset = a.offset, bytes = a.data_bytes;
     const int16_t *src = reinterpret_cast<const int16_t *>(gAudio.bufferVa + kCapOffset + slot * gAudio.capBytes + offset);
     const uint32_t count = bytes / 2;
     syncCapture();
     const uint64_t t = gAudio.capPos;
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    const bool gate = (__atomic_load_n(&gAudio.ctl->state, __ATOMIC_ACQUIRE) & ShengAudioMicGate) != 0;
+    for (uint32_t i = 0; i < count; ++i)
+        gAudio.in[(t + i) % kRingFrames] = sheng_audio_gate_sample(&gAudio.micGate, src[i], gate);
+#else
     for (uint32_t i = 0; i < count; ++i) gAudio.in[(t + i) % kRingFrames] = src[i];
+#endif
 #if defined(SHENG_NATIVE_IOA2_AUDIO) && SHENG_NATIVE_IOA2_AUDIO && !(defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX)
     if (gAudio.ioa2 && __atomic_load_n(&gAudio.ioa2->mic_running, __ATOMIC_ACQUIRE) && gAudio.ioa2->mic_ring) {
         for (uint32_t i = 0; i < count; ++i) gAudio.ioa2->mic_ring[(t + i) % NATIVE_IOA2_RING_FRAMES] = src[i];
@@ -1269,11 +1379,17 @@ void captured(const ArAnswer &a, uint32_t slot) {
 #endif
     if (count) notePeak(src, count, 16);
     gAudio.capPos = t + count;
-    gAudio.ctl->in_written = gAudio.capPos;
+    __atomic_store_n(&gAudio.ctl->in_written, gAudio.capPos, __ATOMIC_RELEASE);
     if (count < gAudio.periodFrames) native_audio_sync[3] = native_audio_sync[3] + (1 << 16);
     gAudio.capDone++;
     gAudio.ctl->in_frames = gAudio.ctl->in_frames + count;
-    native_mic_capture[3] = native_mic_capture[3] + 1;
+    if (native_mic_capture[3] < INT32_MAX) native_mic_capture[3] = native_mic_capture[3] + 1;
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    if (count) native_mic_capture[0] = 7;
+    native_mic_capture[1] = 0;
+    if (native_mic_capture[4] <= INT32_MAX - (int32_t)bytes)
+        native_mic_capture[4] = native_mic_capture[4] + (int32_t)bytes;
+#endif
     if (gAudio.capturing && !gAudio.inputFault) while (gAudio.capInFlight < gAudio.inFlightMax && askCapture(gAudio.capNext)) gAudio.capNext++;
 }
 
@@ -1295,19 +1411,26 @@ void handle(const ArAnswer &a) {
             native_ioa2_on_output_dma(NATIVE_IOA2_ROUTE_SPEAKER, gAudio.ctl->out_frames, mach_absolute_time());
         }
 #endif
+        if (gAudio.running && !gAudio.stockGraphs && !gAudio.statusRead && gAudio.done - gAudio.first == 10) {
+            readAmpStatus(); gAudio.statusRead = true;
+            // The status program acknowledges EINT1. Preserve a hard trip
+            // in software and stop refilling the legacy stream.
+            if (native_audio_stats[8]) gAudio.outputBlocked = gAudio.outputFault = true;
+        }
         if (gAudio.running && !gAudio.outputFault) {
             if (!gAudio.tone && !gAudio.priming) syncPlayback();
             while (gAudio.inFlight < gAudio.inFlightMax && submit(gAudio.next)) gAudio.next++;
-        }
-        if (gAudio.running && !gAudio.stockGraphs && !gAudio.statusRead && gAudio.done - gAudio.first == 10) {
-            readAmpStatus(); gAudio.statusRead = true;
         }
     } else if (a.opcode == AR_OP_READ_DONE) {
         uint32_t slot;
         const int result = ar_stream_complete(&gAudio.capture, &a, &slot);
         if (!result) return;
         gAudio.inputProgress = nowMs();
-        if (result < 0) {native_audio_stats[1] = (int32_t)a.status; gAudio.inputFault = true; return;}
+        if (result < 0) {
+            native_audio_stats[1] = (int32_t)a.status;
+            native_mic_capture[1] = (int32_t)a.status;
+            native_mic_capture[0] = -12; gAudio.inputFault = true; return;
+        }
         captured(a, slot);
     } else if (a.opcode == GPR_OP_BASIC_RESULT && a.status) {
         if (ar_stream_error(&gAudio.playback, &a)) {native_audio_stats[1]=(int32_t)a.status; stockFault(11); gAudio.outputFault = true;}
@@ -1537,6 +1660,13 @@ bool resetStockAmps() {
 bool recoverStockOutput() {
     if (!native_stock_audio.available || gAudio.legacyGraphs || gAudio.running || !gAudio.up ||
         nowMs() < gAudio.outputRetry || gAudio.recoveryAttempts >= 3 || gAudio.outputMapUncertain) return false;
+    // A confirmed protection trip must survive automatic recovery. Resetting
+    // the six amps would erase both the hardware latch and our fault record.
+    // Transport failures without a completed EINT1 read remain retryable.
+    for (unsigned amp = 0; amp < CS35_AMPS; ++amp) {
+        const Cs35HaloRuntime &r = gAudio.ampRuntime[amp];
+        if (r.fault_io == 1 && r.fault_reg == CS35_IRQ1_EINT_1 && (r.fault_value & CS35_EINT1_ERRORS)) return false;
+    }
     ++gAudio.recoveryAttempts;
     gAudio.outputRetry = nowMs() + 5000;
     gAudio.outputBlocked = true;
@@ -1697,11 +1827,13 @@ bool openMicGraphs() {
         gAudio.micGraphMask |= 2;
         if (!command(ar_open_capture_stream(b, sizeof b, kPort, nextToken()), b, AR_OP_GRAPH_OPEN)) {capStage(-8); return false;}
         if (!command(ar_config_capture_stream(b, sizeof b, kPort, nextToken(), &f), b, AR_OP_SET_CFG)) {capStage(-9); return false;}
+#if !(defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX)
         prepared = true;
         for (uint32_t sg : kMicUp)
             if (!command(ar_graph_command(b, sizeof b, kPort, nextToken(), AR_OP_GRAPH_PREPARE, sg), b, AR_OP_GRAPH_PREPARE)) {capStage(-10); return false;}
         for (uint32_t sg : kMicUp)
             if (!command(ar_graph_command(b, sizeof b, kPort, nextToken(), AR_OP_GRAPH_START, sg), b, AR_OP_GRAPH_START)) {capStage(-11); return false;}
+#endif
         return true;
     };
     if (open()) return true;
@@ -1727,10 +1859,16 @@ bool recoverStockInput() {
     memset(&gAudio.capture, 0, sizeof gAudio.capture);
     gAudio.inputBlocked = false;
     if (!openMicGraphs()) {gAudio.inputBlocked = true; return false;}
-    // openMicGraphs leaves the route started; stop before exposing it to HAL.
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    // The replacement graphs are configured but idle until the next input request.
+    if (!setMicTxMute(true)) {gAudio.inputBlocked = true; return false;}
+    gAudio.inputRetry = 0;
+#else
+    // The legacy probe leaves the route started. Stop before exposing it to HAL.
     gAudio.capturing = true;
     stopInput();
     if (gAudio.inputBlocked) return false;
+#endif
     gAudio.micReady = true;
     __atomic_or_fetch(&gAudio.ctl->state, ShengAudioInputReady, __ATOMIC_ACQ_REL);
     IOLog("[audio-stock] capture-recovered=%u map=separate\n", gAudio.inputRecoveryAttempts);
@@ -1788,10 +1926,17 @@ bool micStream(uint8_t dev, uintptr_t tx, uintptr_t m) {
     wr32(tx, 0x400, rd32(tx, 0x400) | 0x20);
     capStage(5);
     // The DSP's capture graphs.
-    uint8_t b[GPR_MAX_PACKET];
     if (!openMicGraphs()) return false;
-    capStage(6);
     IOSleep(300);
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    // audio=4 provisions input. Boot never starts a capture graph, unmutes
+    // the TX decimator, submits a READ or collects the old 200-period probe.
+    if (!setMicTxMute(true)) {capStage(-12); closeMicGraphs(true, true, false); return false;}
+    gAudio.micHardwareReady = gAudio.micReady = true;
+    return true;
+#else
+    uint8_t b[GPR_MAX_PACKET];
+    capStage(6);
     wr32(tx, 0x400, rd32(tx, 0x400) & ~0x10u);   // unmute after the analog path's settling time
     gAudio.micHardwareReady = true;
     // Read 200 periods from the capture slots in the second half of the DSP buffer.
@@ -1850,6 +1995,7 @@ bool micStream(uint8_t dev, uintptr_t tx, uintptr_t m) {
     else closeMicGraphs(true, true, false);
     gAudio.micReady = native_mic_capture[0] == 7;
     return gAudio.micReady;
+#endif
 }
 
 bool micBringUp() {
@@ -1879,7 +2025,12 @@ bool micBringUp() {
     wr32(slew.va, (uint32_t)(kLpassSlew & 0xfff), sv);
     micStage(5);
     // VA macro frame sync generator (the TX macro's fsgen), then the TX macro MCLK and its SoundWire clock with a reset pulse.
-    Region va, tx;
+    Region va;
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    Region &tx = gAudio.micTx;
+#else
+    Region tx;
+#endif
     if (!mapRegion(kVaMacro, 0x1000, va) || !mapRegion(kTxMacro, 0x1000, tx)) {micFail(5); return false;}
     wr32(va.va, 0x0, rd32(va.va, 0x0) | 1);
     wr32(va.va, 0x4, rd32(va.va, 0x4) | 3);
@@ -2051,6 +2202,14 @@ extern "C" void sheng_audio_sleep_quiesce(void) {
         IOSleep(5);
     }
 }
+
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+// The boot snapshot describes the ADSP module only, independent of hotplug and playback.
+extern "C" const char *sheng_audio_dp_boot_amdb(void) {
+    const char *state = __atomic_load_n(&gDpAudioBootAmdb, __ATOMIC_ACQUIRE);
+    return state ? state : "unqueried";
+}
+#endif
 
 // The plug-in's record of unanswered properties (ShengAudioDiag in the control page), for the log.
 extern "C" const ShengAudioDiag *sheng_audio_diag(void) {

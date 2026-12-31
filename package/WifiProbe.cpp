@@ -30,6 +30,11 @@
 #include <sys/kern_control_private.h>
 #include <sys/kpi_mbuf.h>
 #include <sys/errno.h>
+#if defined(SHENG_WIFI_OWNER_CDHASH)
+#include <sys/codesign.h>
+#include <sys/proc.h>
+#include <sys/ubc.h>
+#endif
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODeviceTreeSupport.h>
 #include <libkern/c++/OSData.h>
@@ -40,6 +45,13 @@
 #include <stdint.h>
 
 extern "C" void native_wifi_logf(int level, const char *fmt, ...);
+extern "C" bool sheng_wifi_eap_supported(void) {
+#ifdef SHENG_WIFI_OWNER_CDHASH
+    return true;
+#else
+    return false;
+#endif
+}
 
 // [0] stage (1 mapped, 2 clocks read, 3 controller read; negative: the step that failed), [1] vote 0x52008, [2] vote 0x52000,
 // [3] GDSC, [4] halt bits (bit i set: branch i of kBranches is off), [5] GPIO 80 | 82 << 8 | 94 << 16 (bit 0 input level, bit 1 output),
@@ -91,6 +103,8 @@ extern "C" void native_wifi_net_static_init(void) __asm__("__GLOBAL__sub_I_WifiN
 extern "C" bool sheng_wifi_net_start(const uint8_t mac[6]);
 extern "C" void sheng_wifi_drain_step(void);
 extern "C" void sheng_wifi_awdl_start(const uint8_t mac[6]) __attribute__((weak_import));
+extern "C" bool sheng_wifi_awdl_try_start(const uint8_t mac[6]) __attribute__((weak_import));
+extern "C" bool sm8550_gcc_update32(volatile uint32_t *, uint32_t, uint32_t) __attribute__((weak_import));
 #include "ShengPowerBus.h"
 namespace {
 constexpr uint64_t kGcc = 0x100000, kTlmm = 0xf100000, kParf = 0x1c00000, kDbi = 0x60000000, kPhy = 0x1c06000, kTcsrClkref = 0x1fd5000;
@@ -1098,6 +1112,8 @@ bool netStart() {
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
     // macOS: WifiNet.cpp defines no classes there (en0 is ShengEthernet of the original IONetworkingFamily).
     if (!sheng_wifi_net_start(status.mac)) return false;
+    // en0 stays NetReady on a retry. Its controller can appear before awdl0.
+    if (sheng_wifi_awdl_try_start) return sheng_wifi_awdl_try_start(status.mac);
     if (sheng_wifi_awdl_start) sheng_wifi_awdl_start(status.mac);
     return true;
 #else
@@ -1183,7 +1199,30 @@ errno_t controlError(int status) {
         default: return EIO;
     }
 }
+// The opt-in EAP profile may only send authentication events to the exact
+// signed companion from the same release. A socket privilege alone is insufficient.
+static bool wifiControlAllowed() {
+#ifdef SHENG_WIFI_OWNER_CDHASH
+    uint32_t experiment = 0;
+    PE_parse_boot_argn("wifi-eap", &experiment, sizeof experiment);
+    if (experiment != 1u) return true;
+    proc_t proc = current_proc();
+    if (!proc || !(proc_selfcsflags() & CS_VALID)) return false;
+    const char *identity = cs_identity_get(proc);
+    if (!identity || strcmp(identity, "org.unixnu.wifi.supplicant")) return false;
+    struct cs_blob *blob = csproc_get_blob(proc);
+    const uint8_t *hash = blob ? csblob_get_cdhash(blob) : nullptr;
+    if (!hash) return false;
+    static constexpr char expected[] = SHENG_WIFI_OWNER_CDHASH;
+    static constexpr char digits[] = "0123456789abcdef";
+    static_assert(sizeof expected == 41, "expected a 20-byte code directory hash");
+    for (unsigned i = 0; i < 20; ++i)
+        if (expected[2*i] != digits[hash[i] >> 4] || expected[2*i + 1] != digits[hash[i] & 15]) return false;
+#endif
+    return true;
+}
 errno_t controlConnect(kern_ctl_ref, sockaddr_ctl *address, void **information) {
+    if (!wifiControlAllowed()) return EPERM;
     auto *owner = static_cast<ControlClient *>(IOMalloc(sizeof(ControlClient)));
     if (!owner) return ENOMEM;
     const int status = nw_wifi_control_attach(&owner->session);
@@ -1583,6 +1622,40 @@ void endpointProbe(volatile uint32_t *a, volatile uint32_t *c, volatile uint32_t
     release(bar);
 }
 
+// QcomDwc3 votes for the USB branches in the same GCC word. Serialize
+// read/modify/write with that driver using the selected SoC's GCC lock.
+bool wifiGccUpdate(volatile uint32_t *reg, uint32_t clear, uint32_t set) {
+    if (sm8550_gcc_update32) return sm8550_gcc_update32(reg, clear, set);
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    return false;
+#else
+    // Older mobile profiles do not link the shared GCC implementation.
+    *reg = (*reg & ~clear) | set;
+    return true;
+#endif
+}
+bool wifiPcieDomains(volatile uint32_t *gcc) {
+    return wifiGccUpdate(gcc + kCollapse / 4, (1u << 0) | (1u << 3), 0);
+}
+bool wifiPcieClocks(volatile uint32_t *gcc) {
+    if (!(gcc[kGdsc / 4] & (1u << 31)) || !(gcc[kPhyGdsc / 4] & (1u << 31))) return false;
+    if (!wifiGccUpdate(gcc + kVote8 / 4, 0, kVote8Bits) ||
+        !wifiGccUpdate(gcc + kVote0 / 4, 0, kVote0Bits)) return false;
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    // Optional PCIe0-only retention. Do not clear other domains' global
+    // sleep votes or change the platform's PSCI suspend state.
+    unsigned retain = 0;
+    if (PE_parse_boot_argn("wifi-pcie-retain", &retain, sizeof retain) && retain == 1) {
+        constexpr uint32_t kRetainFf = 1u << 11, kCfgNocPcieAhb = 1u << 20;
+        const bool verified = wifiGccUpdate(gcc + kGdsc / 4, 0, kRetainFf) &&
+                              wifiGccUpdate(gcc + kPhyGdsc / 4, 0, kRetainFf) &&
+                              wifiGccUpdate(gcc + kVote0 / 4, 0, kCfgNocPcieAhb);
+        native_wifi_logf(verified ? 6 : 4, "wifi: PCIe0 retention readback %u", verified ? 1u : 0u);
+    }
+#endif
+    return true;
+}
+
 // Stage 2; the step reached stays in native_wifi_stats[0], a negative value names the step that failed.
 void bringUp(Window &gcc, Window &tlmm) {
     volatile uint32_t *g = gcc.va, *t = tlmm.va;
@@ -1607,7 +1680,7 @@ void bringUp(Window &gcc, Window &tlmm) {
     native_wifi_stats[0] = 10;
 
     // both GDSCs are votable: a set bit in the collapse register (PCIe0 bit 0, PHY bit 3) keeps them collapsed
-    g[kCollapse / 4] &= ~(1u << 0 | 1u << 3);
+    if (!wifiPcieDomains(g)) {native_wifi_stats[0] = -11; return;}
     unsigned tries = 0;
     while (tries++ < 100 && (!(g[kGdsc / 4] & (1u << 31)) || !(g[kPhyGdsc / 4] & (1u << 31)))) IODelay(10);
     uint32_t power = (g[kGdsc / 4] >> 31) | (g[kPhyGdsc / 4] >> 31) << 1;
@@ -1623,8 +1696,7 @@ void bringUp(Window &gcc, Window &tlmm) {
     waitClear(&g[kAuxRcg / 4], 1u, 100);
     waitClear(&g[kRchngRcg / 4], 1u, 100);
     g[kPipeMux / 4] = (g[kPipeMux / 4] & ~3u) | 2u;
-    g[kVote8 / 4] |= kVote8Bits;
-    g[kVote0 / 4] |= kVote0Bits;
+    if (!wifiPcieClocks(g)) {native_wifi_stats[0] = -12; return;}
     Window clkref = {};
     if (!mapWindow(clkref, kTcsrClkref, 0x1000)) {native_wifi_stats[0] = -12; return;}
     clkref.va[0x100 / 4] |= 1u;

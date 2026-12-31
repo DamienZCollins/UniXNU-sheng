@@ -904,7 +904,9 @@ int main() {
 
     // 6. Refresh rate, VFP-scheduled DCS, and querySurfaceFences delegation.
     assert(ops->querySurfaceFences == nullptr);
-    assert(ops->setRefreshRate(ops->context, 144u) && ops->getRefreshRate(ops->context) == 144u);
+    assert(!ops->setRefreshRate(ops->context, 144u) && ops->getRefreshRate(ops->context) == 120u);
+    assert(!ops->setRefreshRate(ops->context, 90u) && !ops->setRefreshRate(ops->context, 60u));
+    assert(ops->setRefreshRate(ops->context, 120u) && ops->getRefreshRate(ops->context) == 120u);
     assert(!ops->setRefreshRate(ops->context, 75u));
     const uint8_t dcs[2] = {0x51u, 0xffu};
     assert(ops->scheduleVfpDcs(ops->context, dcs, sizeof(dcs), 0u));
@@ -1953,6 +1955,58 @@ int main() {
         mock.clearOnCtlFlushRead = mock.ctlFlushReads + 1u;
         ops->stop(ops->context);
         assert(gHostMmioActive == 0u && gHostMmioEnters == gHostMmioExits && gHostMmioDenied > 0u);
+    }
+
+    // Internal PCC is opt-in. Capture both calibrations before either
+    // write, include both halves in the frame and wait for the DSPP latch.
+    {
+        using namespace sheng_warmth;
+        const auto left = base(0u), right = base(1u);
+        assert(!mock.mdp.count(left) && !mock.mdp.count(right));
+        assert(ops->start(ops->context, 3048u, 2032u, 120u));
+        mock.hwLatchClearAll();
+        mock.mdp[ctl0 + 0x0f4u] = 0x6u;
+        mock.mdp[left + 0x10] = 0x111u; // bypassed firmware calibration
+        mock.mdp[right] = 1u;
+        mock.mdp[right + 0x10] = 0x8200u;
+        mock.mdp[right + 0x20] = 0x8100u;
+        mock.mdp[right + 0x30] = 0x7f00u;
+        mock.mdp[right + 0x18] = 0x3ff00u; // signed off-diagonal
+        mock.mdp[right + 4u] = 1u; // offset on the second DSPP, refuse both
+        assert(sheng_dpu9_warmth(101u) == kRefused);
+        assert(sheng_dpu9_warmth(50u) == kPending);
+        assert(ops->present(ops->context, layers, 1u, false, &hint));
+        assert(sheng_dpu9_warmth(50u) == kRefused && !(mock.mdp[kCtlFlushOff] & kFlush));
+        assert(mock.mdp[left + 0x10] == 0x111u && mock.mdp[right + 0x30] == 0x7f00u);
+        mock.hwLatchClearAll();
+        assert(ops->pollLatched(ops->context, &confirm));
+        mock.mdp[right + 4u] = 0u;
+        assert(sheng_dpu9_warmth(100u) == kPending);
+        assert(ops->present(ops->context, layers, 1u, true, &hint));
+        assert(mock.mdp[kCtlFlushOff] & kFlush);
+        assert(mock.mdp[ctl0 + 0x13c] == kPcc && mock.mdp[ctl0 + 0x140] == kPcc);
+        assert(mock.mdp[left] == 1u && mock.mdp[right] == 1u);
+        assert(mock.mdp[left + 0x10] == 0x8000u && mock.mdp[right + 0x10] == 0x8200u);
+        assert(mock.mdp[left + 0x20] == 29491u && mock.mdp[left + 0x30] == 23593u);
+        assert(mock.mdp[right + 0x18] == 0x3ff48u);
+        mock.hwLatchClear(~kFlush);
+        assert(!ops->pollLatched(ops->context, &confirm) && sheng_dpu9_warmth(100u) == kPending);
+        mock.hwLatchClearAll();
+        assert(ops->pollLatched(ops->context, &confirm) && sheng_dpu9_warmth(100u) == 100u);
+        mock.mdp[left + 0x30] = 0;
+        assert(ops->start(ops->context, 3048u, 2032u, 120u));
+        assert(ops->present(ops->context, layers, 1u, false, &hint));
+        assert(mock.mdp[left + 0x30] == 23593u && mock.mdp[right + 0x18] == 0x3ff48u);
+        mock.hwLatchClearAll();
+        assert(ops->pollLatched(ops->context, &confirm));
+        assert(sheng_dpu9_warmth(0u) == kPending);
+        assert(ops->present(ops->context, layers, 1u, true, &hint));
+        assert(mock.mdp[left] == 0u && mock.mdp[left + 0x10] == 0x111u);
+        assert(mock.mdp[right] == 1u && mock.mdp[right + 0x18] == 0x3ff00u && mock.mdp[right + 0x30] == 0x7f00u);
+        mock.hwLatchClearAll();
+        assert(ops->pollLatched(ops->context, &confirm) && sheng_dpu9_warmth(0u) == 0u);
+        assert(!gDpu9.warmth.captured && !gDpu9.warmth.staged);
+        std::puts("PASS dual DSPP calibration, rejection, shared CTL latch, wake and exact restore");
     }
 
     std::printf("PASS: ShengDpu9Backend v2 host test (2-LM src_split, 4-layer, DP-safe 0x0f0f slots, LM0+1 blend, VIG0 QoS, SmartDMA REC1, CTL_LAYER_EXT4, DMA4/5 release, split QSEED4+CSC10, UBWC data+meta, 3-stage busy, mainline lifetime/deadline/clear-order guards, cursor seam, layer counters, keyless stop, routing-only flush, latch acknowledgments, lock allocation, mapped extents, pending DMA4/5, retired anchors, UBWC pending/commit/invalidate, wake layout invalidation, DISP_CC MMIO enter/exit gating)\n");

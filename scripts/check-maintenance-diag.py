@@ -36,6 +36,8 @@ static int copy_text(char *out, const char *src, size_t n) {
 ''' + handler + '\n' + stamp[stamp.index('SYSCTL_DECL('):] + r'''
 int charger_sysctl(char *buf) { return unixnu_charger_diag(0,0,0,buf); }
 int build_sysctl(char *buf) { (void)sheng_build_desc; return unixnu_sheng_build(0,0,0,buf); }
+int trial_sysctl(char *buf) { (void)sheng_trials_desc; return unixnu_sheng_trials(0,0,0,buf); }
+int variant_sysctl(char *buf) { return unixnu_sheng_variant(0,0,0,buf); }
 '''
 
 base = (PACKAGE / 'tests/battery_service_host.cpp').read_text().split('int main()')[0]
@@ -46,6 +48,8 @@ extern "C" {
 volatile uint32_t native_usb_stats[54];
 int charger_sysctl(char *);
 int build_sysctl(char *);
+int trial_sysctl(char *);
+int variant_sysctl(char *);
 }
 static PowerSample read_sample(ChargeClock &clock) {
     const char *cpu = "version=1 available=1 mode=4 panel_off=0 age_ns=8000000 power_mode=0 thermal_level=0\n";
@@ -60,6 +64,9 @@ int main() {
     char data[2048];
     assert(build_sysctl(data) > 0);
     assert(!strcmp(data, "sheng/26C5035r/8gb/16k/" SHENG_MAINTENANCE_COMMIT));
+    assert(trial_sysctl(data) > 0);
+    assert(!strcmp(data, "sheng-trials/v1/pen4/panel-auto/dp-hidpi/wifi-pcie-retain/cam-af/usb-idle/wake120/eap/dp-audio-check/slot-read"));
+    assert(variant_sysctl(data) > 0 && !strcmp(data, "sheng-features/v1/encoder=0"));
     Fixture d;
     assert(d.startBattery());
     d.link(true); d.drain();
@@ -71,6 +78,15 @@ int main() {
     ChargeClock clock = {};
     PowerSample s = read_sample(clock);
     assert(s.source_known && s.pack_valid && s.external && s.charging && can_switch(s,1));
+    d.bm.valid &= ~(UINT64_C(1) << BmCapacity);
+    d.publish(); s = read_sample(clock);
+    assert(charger_sysctl(data) > 0 && strstr(data, " pct=-1 ") && strstr(data, " inhibited=-1\n"));
+    assert(d.lastCapacity == 80 && !d.critical && s.source_known && s.pack_valid);
+    assert(!s.capacity_known && !can_switch(s,1));
+    d.sample(BmGauge1Remaining,2000); d.sample(BmGauge1Full,4000);
+    d.sample(BmGauge2Remaining,2000); d.sample(BmGauge2Full,4000);
+    d.publish(); s = read_sample(clock);
+    assert(d.lastCapacity == 50 && s.capacity_known && can_switch(s,1));
     nowMs += 25000; d.bm.responses++; d.counters();
     assert(read_sample(clock).pack_valid);
     nowMs++; d.bm.responses++; d.counters(); s = read_sample(clock);

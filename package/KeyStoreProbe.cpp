@@ -50,6 +50,16 @@ volatile uint32_t native_aks_user_sel_count[SHENG_AKS_DIAG_SELECTORS];
 volatile int32_t native_aks_user_sel_rc[SHENG_AKS_DIAG_SELECTORS];
 volatile uint32_t native_aks_ring_seq;
 struct sheng_aks_ring_entry native_aks_ring[SHENG_AKS_DIAG_RING];
+// Coarse storage outcomes only. These counters are never a source of identity
+// or a reason to retry, recreate, unlock or discard a file.
+static volatile uint32_t gAksSourceFlags;
+#ifdef SHENG_HAVE_AKS_KEYBAG_FILE
+static volatile uint32_t gKeybagLoaded;
+#endif
+enum : uint32_t {
+    BagWaiting = 0, BagLoading = 1, BagReadFailed = 2, BagLoaded = 3,
+    BagNoFile = 4, BagRejected = 5, BagUnavailable = 6
+};
 bool native_aks_state_enabled(void) {
     static int cached = -1;
     if (cached < 0) {
@@ -217,30 +227,43 @@ bool native_aks_keybag_write_slot(uint32_t slotIndex, const uint8_t slotData[409
     return unixnu::aks_keybag_file::writeSlot(native_owner_data_device, slotIndex, slotData) == 0;
 }
 static void native_aks_keybag_try_load(void) {
-    static volatile uint32_t gKeybagLoaded = 0;
     if (__atomic_load_n(&gKeybagLoaded, __ATOMIC_ACQUIRE) != 0) return;
     if (native_aks_keybag_enabled() <= 0 || !&native_aks_keybag_load_slots || !keybag_data_ready()) return;
     uint32_t expected = 0;
-    if (!__atomic_compare_exchange_n(&gKeybagLoaded, &expected, 1u, false,
+    if (!__atomic_compare_exchange_n(&gKeybagLoaded, &expected, BagLoading, false,
                                      __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
     // Allocate the 8 KiB dual-slot buffer off the kernel stack.
     constexpr size_t kDual = unixnu::aks_keybag::kDualSlotBytes;
     uint8_t *buf = static_cast<uint8_t *>(IOMallocData(kDual));
     if (!buf) {
-        __atomic_store_n(&gKeybagLoaded, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gKeybagLoaded, BagWaiting, __ATOMIC_RELEASE);
         return;
     }
     memset(buf, 0, kDual);
     int err = unixnu::aks_keybag_file::loadDualSlots(native_owner_data_device, buf);
     if (err == 0 || err == ENOENT) {
-        (void)native_aks_keybag_load_slots(buf, buf + unixnu::aks_keybag::kSlotSize);
+        const int32_t rc = native_aks_keybag_load_slots(buf, buf + unixnu::aks_keybag::kSlotSize);
+        const uint32_t state = rc ? BagRejected : (err == ENOENT ? BagNoFile : BagLoaded);
+        __atomic_store_n(&gKeybagLoaded, state, __ATOMIC_RELEASE);
     } else {
         // Any non-ENOENT error (e.g. bad permissions/device/read failure) leaves keybag uninitialized/closed.
-        __atomic_store_n(&gKeybagLoaded, 2u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gKeybagLoaded, BagReadFailed, __ATOMIC_RELEASE);
     }
     native_aks_keybag_free_scratch(buf, kDual);
 }
 #endif
+void native_aks_store_snapshot(uint32_t out[4]) {
+    out[0] = native_aks_keybag_enabled() > 0 ? 1u : 0u;
+#ifdef SHENG_HAVE_AKS_KEYBAG_FILE
+    out[1] = keybag_data_ready() ? 1u : 0u;
+    out[2] = &native_aks_keybag_load_slots
+        ? __atomic_load_n(&gKeybagLoaded, __ATOMIC_ACQUIRE) : BagUnavailable;
+#else
+    out[1] = 2u;
+    out[2] = BagUnavailable;
+#endif
+    out[3] = __atomic_load_n(&gAksSourceFlags, __ATOMIC_ACQUIRE);
+}
 static void aks_publish(void) {
     // Slot 0: counters; slot 1: selector:count tokens ('e' = the last answer was an error). Slots 2-3 belong to the Data store.
     char row[48];
@@ -256,7 +279,7 @@ static void aks_publish(void) {
         memcpy(row + used, token, (size_t)n + 1);
         used += (unsigned)n;
     }
-    char head[48];
+    char head[48] = {};
     snprintf(head, sizeof head, "AKS opens=%u calls=%u",
              __atomic_load_n(&native_aks_opens, __ATOMIC_RELAXED),
              __atomic_load_n(&native_aks_calls, __ATOMIC_RELAXED));
@@ -270,22 +293,36 @@ static void aks_publish(void) {
 // The identity that keys software wrapping. Optional persistent /private/var/.unixnu-aks-identity-v1 safeguard
 // (aks-data-identity=1 load read-only, =2 load-or-create on the verified Data device); otherwise /chosen/unique-chip-id.
 size_t native_aks_device_id(uint8_t *out, size_t capacity) {
+    if (!out || !capacity) return 0;
 #ifdef SHENG_HAVE_AKS_IDENTITY_FILE
     static uint8_t cachedFileId[unixnu::aks_identity::kIdentityBytes];
-    static bool cachedFileValid = false;
+    // An independent first call can arrive on another service workloop.
+    // Publish one complete cache entry. Never copy from a writer in progress.
+    static volatile uint32_t cacheState;
     unsigned fileMode = 0;
     if (capacity >= unixnu::aks_identity::kIdentityBytes &&
         PE_parse_boot_argn("aks-data-identity", &fileMode, sizeof(fileMode)) && fileMode >= 1u) {
-        if (!cachedFileValid && &native_owner_data_device && &native_owner_data_stage && &native_owner_data_status &&
+        if (__atomic_load_n(&cacheState, __ATOMIC_ACQUIRE) != 2u &&
+            &native_owner_data_device && &native_owner_data_stage && &native_owner_data_status &&
             native_owner_data_stage >= 4 && native_owner_data_status == 0 && native_owner_data_device != NODEV) {
             uint8_t loaded[unixnu::aks_identity::kIdentityBytes] = {};
             if (unixnu::aks_identity::loadOrCreateDataIdentity(native_owner_data_device, loaded, fileMode >= 2u) == 0) {
-                memcpy(cachedFileId, loaded, sizeof(cachedFileId));
-                cachedFileValid = true;
+                uint32_t expected = 0;
+                if (__atomic_compare_exchange_n(&cacheState, &expected, 1u, false,
+                                                __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                    memcpy(cachedFileId, loaded, sizeof(cachedFileId));
+                    __atomic_store_n(&cacheState, 2u, __ATOMIC_RELEASE);
+                }
+                // If another workloop is still publishing, the complete
+                // read from this call is already valid and needs no wait.
+                memcpy(out, expected == 2u ? cachedFileId : loaded, sizeof(loaded));
+                __atomic_fetch_or(&gAksSourceFlags, 1u, __ATOMIC_RELAXED);
+                return sizeof(loaded);
             }
         }
-        if (cachedFileValid) {
+        if (__atomic_load_n(&cacheState, __ATOMIC_ACQUIRE) == 2u) {
             memcpy(out, cachedFileId, sizeof(cachedFileId));
+            __atomic_fetch_or(&gAksSourceFlags, 1u, __ATOMIC_RELAXED);
             return sizeof(cachedFileId);
         }
     }
@@ -293,13 +330,14 @@ size_t native_aks_device_id(uint8_t *out, size_t capacity) {
     IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
     OSData *id = chosen ? OSDynamicCast(OSData, chosen->getProperty("unique-chip-id")) : nullptr;
     size_t n = 0;
-    if (id && id->getLength() >= 8 && id->getLength() <= capacity) {
+    if (id && id->getLength() >= 8 && id->getLength() <= capacity && id->getBytesNoCopy()) {
         const uint8_t *bytes = static_cast<const uint8_t *>(id->getBytesNoCopy());
         bool nonzero = false;
         for (unsigned i = 0; i < id->getLength(); ++i) { out[i] = bytes[i]; nonzero |= bytes[i] != 0; }
         if (nonzero) n = id->getLength();
     }
     if (chosen) chosen->release();
+    __atomic_fetch_or(&gAksSourceFlags, n ? 2u : 4u, __ATOMIC_RELAXED);
     return n;
 }
 void native_aks_opened(void) {

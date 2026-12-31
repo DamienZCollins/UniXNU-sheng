@@ -2021,6 +2021,36 @@ unsigned bootArg(const char *name, unsigned fallback) {
 }
 volatile uint32_t gMetalStage = 0, gMetalRegistered = 0;
 volatile int gMetalKext = -99, gMetalStatus = 0;
+
+static bool registerMetalAccelerator(IOService *accelerator, IOService *provider) {
+    // IOService::attach(nullptr) installs the service as the registry root.
+    if (!provider) return false;
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    // SPDisplaysReporter reads the first child of sgx. Its display scan
+    // requires device_type, which can also make it show the CPU brand.
+    accelerator->setProperty("model", "Adreno 740");
+    accelerator->setProperty("gpu-core-count", 6, 32);   // shader processors
+    IOService *gpuNode = new IOService;
+    if (gpuNode && gpuNode->init()) {
+        gpuNode->setName("sgx");
+        if (gpuNode->setProperty("device_type", "sgx") && gpuNode->attach(provider)) {
+            if (accelerator->attach(gpuNode)) {
+                accelerator->registerService();
+                gpuNode->registerService();
+                gpuNode->release();
+                return true;
+            }
+            gpuNode->detach(provider);
+        }
+    }
+    OSSafeReleaseNULL(gpuNode);
+    // The optional reporting node must not prevent Metal discovery.
+#endif
+    if (!accelerator->attach(provider)) return false;
+    accelerator->registerService();
+    return true;
+}
+
 // Stages: 1 kext load attempted, 2 parent metaclass found, 3 own class registered, 4 object created and initialised, 5 published.
 void publishMetal() {
     gMetalStage = 1;
@@ -2064,26 +2094,11 @@ void publishMetal() {
     gMetalStage = 4;
     IOService *attachParent = native_adreno_published_service ? native_adreno_published_service() : nullptr;
     if (!attachParent) attachParent = IOService::getPlatform();
-#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-    // System Information lists the GPU that is the first child of a service named "sgx", by these two properties. The node also
-    // needs device_type "sgx": SPDisplaysReporter skips its display scan without it, and with it the report takes the GPU name
-    // from the platform CPU description instead of the model property below.
-    accelerator->setProperty("model", "Adreno 740");
-    accelerator->setProperty("gpu-core-count", 6, 32);   // shader processors
-    IOService *gpuNode = new IOService;
-    if (gpuNode && gpuNode->init()) {
-        gpuNode->setName("sgx");
-        gpuNode->setProperty("device_type", "sgx");
-        if (gpuNode->attach(attachParent)) attachParent = gpuNode;
+    if (!registerMetalAccelerator(accelerator, attachParent)) {
+        accelerator->release();
+        gMetalStatus = kIOReturnNotAttached;
+        return;
     }
-    const bool gpuNodeUp = attachParent == gpuNode;
-    OSSafeReleaseNULL(gpuNode);   // the registry holds it
-#endif
-    if (!accelerator->attach(attachParent)) {accelerator->release(); gMetalStatus = kIOReturnNotAttached; return;}
-    accelerator->registerService();
-#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-    if (gpuNodeUp) attachParent->registerService();
-#endif
     gMetalRegistered = 1;
     gMetalStage = 5;
 }
@@ -2777,7 +2792,6 @@ extern volatile uint32_t native_adreno_method_stats[22][4] __attribute__((weak_i
 uint32_t native_adreno_submit_count(void) __attribute__((weak_import));
 bool sheng_sched_has_active_gpu_render(void) __attribute__((weak_import));
 extern volatile uint32_t native_thermal_info[9] __attribute__((weak_import));
-extern volatile int32_t native_thermal_now[8] __attribute__((weak_import));
 extern volatile uint32_t sheng_system_sleeping __attribute__((weak_import));
 extern volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
 extern volatile uint32_t native_external_display_active __attribute__((weak_import));
@@ -2844,6 +2858,10 @@ bool gpuVote(unsigned level) {
     uint32_t out[16], error = 0;
     size_t count = 0;
     if (gGpuHfiLock) IOLockLock(gGpuHfiLock);
+    if (level > 1u && &sheng_system_sleeping && __atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE)) {
+        if (gGpuHfiLock) IOLockUnlock(gGpuHfiLock);
+        return false;
+    }
     const bool ok = !(AdrenoHfiExchange(&gColdDevice.hfi, 30, vote, 3, 1000, hfiWait, out, 16, &count, &error) || error);
     if (ok) {
         native_gpu_perf_vote[0] = level;
@@ -2925,6 +2943,7 @@ void gpuDcvsThread(void *, wait_result_t) {
     uint64_t lastBusy = gpuBusyTicks(), lastT = mach_absolute_time(), idleSince = lastT;
     uint64_t runNs = 0, winBusy = 0, winNs = 0, atLevel[kGpuTop + 1] = {};
     ShengGpuDcvsState dcvsState = {};
+    sheng_gpu_thermal_sample thermal = {THERMAL_NONE, 0};
     unsigned hold = 0;
     unsigned span = bootArg("gpu-dcvs-span", 3);
     if (span < 1) span = 1;
@@ -2979,6 +2998,14 @@ void gpuDcvsThread(void *, wait_result_t) {
             cur = native_gpu_perf_vote[0] ? native_gpu_perf_vote[0] : 1u;
             native_gpu_dcvs[1] = cur;
             dcvsState.down = 0;
+            // Drop pre-sleep demand, but retain any thermal limits until the new sample.
+            hold = spanAt = keptAt = spanActive = 0;
+            runNs = touchEnd = wakeEnd = 0;
+            for (unsigned i = 0; i < span; ++i) spanBusy[i] = spanNs[i] = spanWork[i] = 0;
+            for (unsigned i = 0; i < keep; ++i) kept[i] = 0;
+            __atomic_store_n(&gDcvsLastDisplayWait, uint64_t(0), __ATOMIC_RELAXED);
+            hidCount = hidActivity();
+            idle = false;
             lastBusy = gpuBusyTicks();
             lastT = mach_absolute_time();
             idleSince = lastT;
@@ -3036,13 +3063,20 @@ void gpuDcvsThread(void *, wait_result_t) {
         uint64_t peak = 0;
         for (unsigned i = 0; i < keep; ++i) if (kept[i] > peak) peak = kept[i];
         runNs = busyNs * 100 >= ns * 95 ? runNs + ns : 0;
-        const uint32_t powerMode = sheng_power_read_mode();
+        ShengThermalBoostSnapshot tsnap = {};
+        const bool have = sheng_thermal_boost_snapshot && sheng_thermal_boost_snapshot(&tsnap);
+        uint64_t nowNs = 0;
+        absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
+        const bool validGpu = sheng_gpu_thermal_update(&thermal, have ? &tsnap : nullptr, nowNs);
+        const bool unavailable = !validGpu && &native_thermal_info && native_thermal_info[0] != 0;
+        const uint32_t powerMode = unavailable ? SHENG_GPU_PM_LOW_POWER : sheng_power_read_mode();
         const bool extActive = &native_external_display_active &&
             __atomic_load_n(&native_external_display_active, __ATOMIC_ACQUIRE) != 0;
         const bool panelOff = (&native_legacy_panel_off &&
             __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0) && !extActive;
-        const uint32_t thermLevel = &sheng_thermal_pressure_level
+        const uint32_t liveLevel = &sheng_thermal_pressure_level
             ? __atomic_load_n(&sheng_thermal_pressure_level, __ATOMIC_ACQUIRE) : 0u;
+        const uint32_t thermLevel = thermal.pressure > liveLevel ? thermal.pressure : liveLevel;
         const bool activeGpuRender = (&sheng_sched_has_active_gpu_render != nullptr) &&
             sheng_sched_has_active_gpu_render();
         cfg = sheng_gpu_dcvs_effective_config_ex(&baseCfg, powerMode, panelOff, thermLevel, activeGpuRender);
@@ -3050,6 +3084,7 @@ void gpuDcvsThread(void *, wait_result_t) {
             __atomic_load_n(&sheng_bright_save, __ATOMIC_ACQUIRE) != 0u);
         sheng_gpu_dcvs_apply_bright_save(&cfg, powerMode, panelOff, activeGpuRender, brightSaveOn);
         gDcvsDisplayWake = cfg.display_wake;
+        if (!cfg.allow_boost) touchEnd = wakeEnd = 0;
         if (active) {
             idleSince = t;
             if (idle) {
@@ -3073,21 +3108,7 @@ void gpuDcvsThread(void *, wait_result_t) {
         const uint64_t dispWait = __atomic_load_n(&gDcvsLastDisplayWait, __ATOMIC_RELAXED);
         uint64_t dispAgeNs = UINT64_MAX;
         if (dispWait && t >= dispWait) absolutetime_to_nanoseconds(t - dispWait, &dispAgeNs);
-        int32_t gpuMc = SHENG_GPU_THERMAL_NONE;
-        if (&sheng_thermal_boost_snapshot) {
-            ShengThermalBoostSnapshot tsnap = {};
-            if (sheng_thermal_boost_snapshot(&tsnap)) {
-                uint64_t nowNs = 0;
-                absolutetime_to_nanoseconds(t, &nowNs);
-                if (nowNs < tsnap.sample_ns) nowNs = tsnap.sample_ns;
-                if (sheng_thermal_snapshot_fresh(tsnap.sample_count, tsnap.sample_ns, nowNs, 2000000000ull))
-                    gpuMc = tsnap.gpu_mc;
-                else if (dcvsState.cooling)
-                    gpuMc = cfg.max_mc; /* hold active cooldown on stale sampler snapshot */
-            }
-        } else if (&native_thermal_info && native_thermal_info[0] == 2 && &native_thermal_now) {
-            gpuMc = native_thermal_now[SHENG_GPU_THERMAL_GROUP_GPU];
-        }
+        const int32_t gpuMc = thermal.mc;
         const ShengGpuDcvsInput dcvsIn = {
             cur, hold, spanActive, active, busyActive,
             sumBusy, sumNs, need, peak, runNs, quietNs, dispAgeNs,

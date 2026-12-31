@@ -479,6 +479,74 @@ static void test_usb_guard_sample_loss(void) {
     }
 }
 
+static void test_unconfirmed_cooling(void) {
+    ShengChargeThermal st;
+    ShengCtOutput out;
+    ShengCtInput in = {0};
+    in.external = 1u;
+    in.dt_ms = SHENG_CT_POLL_MS;
+    in.max_level = 15u;
+    sheng_ct_init(&st);
+    in.battery_mc = 44000;
+    sheng_ct_step(&st, &in, &out);
+    CHECK(out.fcc_ua == 1000000u);
+    in.hold_limits = 1u;
+    in.battery_mc = 34000;
+    sheng_ct_step(&st, &in, &out);
+    CHECK(!out.write_due && out.fcc_ua == 1000000u);
+    in.hold_limits = 0u;
+    in.battery_mc = 43999;
+    sheng_ct_step(&st, &in, &out);
+    CHECK(!out.write_due && out.fcc_ua == 1000000u);
+    in.battery_mc = 43500;
+    sheng_ct_step(&st, &in, &out);
+    CHECK(out.write_due && out.fcc_ua > 1000000u);
+
+    /* A rejected sample must not clear any individual monitor threshold.
+     * The other sensor terms sum to 13920 mC with a 35 C pack. */
+    in.battery_mc = 35000;
+    in.board_valid = 1u;
+    for (unsigned i = 0; i < SHENG_CT_MONITOR_LEVELS; ++i) {
+        sheng_ct_init(&st);
+        const ShengCtMonitorStep *step = &kShengCtMonitorBat[i];
+        in.quiet_mc = step->trig_mc - 13920;
+        sheng_ct_step(&st, &in, &out);
+        CHECK((st.monitor_flags >> i) & 1u);
+        in.hold_limits = 1u;
+        in.quiet_mc = step->clr_mc - 13920;
+        sheng_ct_step(&st, &in, &out);
+        in.hold_limits = 0u;
+        ++in.quiet_mc;
+        sheng_ct_step(&st, &in, &out);
+        CHECK((st.monitor_flags >> i) & 1u);
+        --in.quiet_mc;
+        sheng_ct_step(&st, &in, &out);
+        CHECK(!((st.monitor_flags >> i) & 1u));
+    }
+
+    /* Losing a previously working ADC group cannot substitute a cool
+     * battery for hot skin, even after the glitch filter would settle. */
+    sheng_ct_init(&st);
+    in.quiet_mc = 45500 - 13920;
+    in.usb_valid = 1u;
+    in.usb_mc = 59000;
+    sheng_ct_step(&st, &in, &out);
+    CHECK(out.fcc_ua == SHENG_CT_FCC_MIN_UA && !st.sensor_missing);
+    in.board_valid = 0u;
+    for (int i = 0; i < 5; ++i) {
+        sheng_ct_step(&st, &in, &out);
+        CHECK(st.sensor_missing && !out.write_due && out.fcc_ua == SHENG_CT_FCC_MIN_UA);
+    }
+    in.board_valid = 1u;
+    in.usb_valid = 0u;
+    in.quiet_mc = 39000 - 13920;
+    sheng_ct_step(&st, &in, &out);
+    CHECK(st.sensor_missing && !out.write_due && out.fcc_ua == SHENG_CT_FCC_MIN_UA);
+    in.usb_valid = 1u;
+    sheng_ct_step(&st, &in, &out);
+    CHECK(!st.sensor_missing && out.write_due && out.fcc_ua > SHENG_CT_FCC_MIN_UA);
+}
+
 static uint32_t le32_u(const uint8_t *p) {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
@@ -696,6 +764,7 @@ int main(void) {
     test_monitor_bat_all_12_steps();
     test_sic_bat_pid_all_profiles_and_jeita();
     test_usb_guard_sample_loss();
+    test_unconfirmed_cooling();
     test_battmgr_op_battery_set();
     test_delayed_battery_set();
     test_multiple_set_timeouts();

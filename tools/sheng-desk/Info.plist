@@ -7,8 +7,9 @@
   <key>CFBundleName</key><string>Sheng Desk</string>
   <key>CFBundleIdentifier</key><string>io.github.DamienZCollins.ShengDesk</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleVersion</key><string>1</string>
-  <key>CFBundleShortVersionString</key><string>1.0</string>
+  <key>CFBundleVersion</key><string>3</string>
+  <key>CFBundleShortVersionString</key><string>1.2</string>
+  <key>NSAccessibilityUsageDescription</key><string>仅在你开启自动弹出后，检测可编辑控件的焦点并请求 macOS 显示虚拟键盘。不读取输入内容或按键。</string>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>NSHighResolutionCapable</key><true/>
 </dict>

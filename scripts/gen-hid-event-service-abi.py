@@ -64,6 +64,10 @@ def main():
         '__ZN17IOHIDEventService19setSystemPropertiesEP12OSDictionary',
         '__ZN17IOHIDEventService13dispatchEventEP10IOHIDEventj',
         '__ZN10IOHIDEvent23ambientLightSensorEventEyjjjjjj',
+        '__ZN10IOHIDEvent14digitizerEventEyjjbjiiiiiij',
+        '__ZN10IOHIDEvent15setIntegerValueEjij',
+        '__ZN10IOHIDEvent13setFixedValueEjij',
+        '__ZN10IOHIDEvent11appendChildEPS_',
     ]
     bindings = {name: hex(syms[name]) for name in required_bindings}
 

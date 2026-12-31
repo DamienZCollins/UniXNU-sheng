@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Compile the WiFi module (Ath12kWifi) to kernel objects for the board build. Usage: build-ath12k-wifi.py <module dir> <output dir>
 Prints one line "OBJ <path>" per object. The module fetches its pinned public sources with tools/fetch-sources.sh and lays out its generated include trees with tools/prepare.sh first."""
-import hashlib, json, shlex, shutil, subprocess, sys
+import hashlib, json, os, shlex, shutil, subprocess, sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -13,6 +13,12 @@ out.mkdir(parents=True, exist_ok=True)
 (out / 'build-report.json').unlink(missing_ok=True)
 raw = out / 'raw'
 raw.mkdir(exist_ok=True)
+join_sources = {}
+if os.environ.get('UNIXNU_XNU_TARGET') == 'macosx' and os.environ.get('UNIXNU_IPSW_BUILD') == '26C5035r':
+    from sheng_wifi_join import stage_kernel
+    root = Path(__file__).resolve().parents[1]
+    kit = root / 'kits/sheng' if (root / 'kits/sheng').is_dir() else root / 'package'
+    join_sources = stage_kernel(module, out / 'sheng-join', eap_kit=kit)
 subprocess.run(['bash', str(module / 'tools/fetch-sources.sh')], check=True, stdout=subprocess.DEVNULL)
 subprocess.run(['bash', str(module / 'tools/prepare.sh')], check=True, stdout=subprocess.DEVNULL)
 clang = subprocess.run(['xcrun', '-f', 'clang'], check=True, capture_output=True, text=True).stdout.strip()
@@ -52,6 +58,9 @@ for line in (module / 'tools/sources.txt').read_text().splitlines():
     obj = out / (('w7_' if '/wifi7/' in str(src) else tree + '_' if tree else '') + src.stem + '.o')
     extra = trees.get(tree, trees['ath12k'] if name.startswith('src/') else [])
     if name.startswith('src/nw_cfg80211_') or name == 'src/nw_awdl_bridge.c': extra = trees['cfg80211']
+    if name in join_sources:
+        src = join_sources[name]
+        extra = [*extra, '-iquote', str(kit)]
     if name == 'src/nw_fils.c': extra = trees['mac80211']
     if name == 'src/nw_crypto_mac80211.c': extra = trees['crypto'] + trees['mac80211']
     if tree == 'crypto' and name == 'aes-siv.c':
@@ -85,10 +94,11 @@ with ThreadPoolExecutor(8) as pool:
 
 # The module's global names (sock_release, kernel_sendmsg, ...) are common in a kernel: give every one the prefix nwk_ except the entry points the board uses.
 keep = {'_nw_wifi_start', '_nw_wifi_step', '_nw_wifi_stop', '_nw_wifi_stats', '_nw_wifi_set_events', '_nw_wifi_scan',
-        '_nw_wifi_scan_frequencies', '_nw_wifi_bss_count',
+        '_nw_wifi_scan_frequencies', '_nw_wifi_bss_count', '_nw_wifi_channels_get',
         '_nw_wifi_bss_get', '_nw_wifi_connect', '_nw_wifi_disconnect', '_nw_wifi_teardown_pending', '_nw_wifi_tx', '_nw_wifi_status_get', '_nw_wifi_where',
         '_nw_wifi_power',
         '_nw_wifi_tx_packet', '_nw_wifi_tx_packet_ex', '_nw_wifi_link_state', '_nw_wifi_diag_summary', '_nw_wifi_country_get',
+        '_nw_wifi_tx_queue_configure', '_nw_wifi_tx_queue_stats_get',
         '_nw_wifi_tx_reasons', '_nw_wifi_buffer_stats_get', '_nw_wifi_buffer_pool_configure', '_nw_wifi_buffer_pool_trim',
         '_nw_wifi_irq_mode', '_nw_wifi_irq_pending', '_nw_wifi_wait_ms', '_nw_wifi_poll',
         '_nw_wifi_m3_request', '_nw_wifi_m3_state'}
@@ -97,7 +107,10 @@ keep.update({'_nw_wifi_control_transport_set', '_nw_wifi_control_attach', '_nw_w
 keep.update({'_nw_wifi_awdl_set_events', '_nw_wifi_awdl_configure', '_nw_wifi_awdl_tx',
              '_nw_wifi_awdl_status_get', '_nw_wifi_awdl_set_chanseq', '_nw_wifi_awdl_sleep_quiesce',
              '_nw_wifi_awdl_tx_action', '_nw_wifi_awdl_set_service_tlvs', '_nw_awdl_diag_rxcfg'})
+keep.update({'_nw_awdl_get_dp_mode', '_nw_awdl_set_dp_mode'})
 keep.update({'_nw_wifi_set_platform', '_nw_mainline_p2p_coex_get'})
+keep.update({'_nw_wifi_connect_enterprise', '_nw_wifi_set_pmk',
+             '_nw_wifi_external_eap_active', '_nw_wifi_external_eap_session'})
 objs = [o for _, o, _ in jobs]
 names = set()
 llvm = Path(subprocess.run(['brew', '--prefix', 'llvm'], check=True, capture_output=True, text=True).stdout.strip()) / 'bin'
@@ -114,6 +127,7 @@ for o in objs:
     subprocess.run([str(llvm / 'llvm-objcopy'), f'--redefine-syms={mapping}', str(o)], check=True)
 (out / 'build-report.json').write_text(json.dumps({
     'runtime': 'mainline', 'legacy_station_linked': False, 'hardware_verified': False,
+    'sheng_external_eap_adapter': bool(join_sources), 'external_eap_default': False,
     'objects': [{'path': str(obj), 'source': str(src), 'source_sha256': hashlib.sha256(src.read_bytes()).hexdigest(),
                  'object_sha256': hashlib.sha256(obj.read_bytes()).hexdigest()} for src, obj, _ in jobs],
     'source_identity': json.loads((module / 'out/source-identity.json').read_text()),

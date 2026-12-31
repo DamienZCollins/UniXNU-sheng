@@ -23,6 +23,60 @@ struct sheng_wifi_scan_result {
     uint8_t unused4[16];
 };
 
+// The module snapshots at most 384 bytes of IEs. Never publish a partial
+// element or use an incomplete RSN as evidence for an open network.
+struct sheng_wifi_scan_metadata {
+    size_t complete;
+    uint8_t protected_bss, owe, transition;
+};
+
+static inline int sheng_wifi_rsn_has_owe(const uint8_t *p, size_t n)
+{
+    // RSN version, group cipher, pairwise suite list, then AKM suite list.
+    if (n < 8 || p[0] != 1 || p[1] != 0) return 0;
+    size_t count = p[6] | ((size_t)p[7] << 8);
+    if (!count || count > (n - 8) / 4) return 0;
+    size_t at = 8 + count * 4;
+    if (n - at < 2) return 0;
+    count = p[at] | ((size_t)p[at + 1] << 8);
+    at += 2;
+    if (count > (n - at) / 4) return 0;
+    for (size_t i = 0; i < count; ++i, at += 4)
+        if (!memcmp(p + at, "\x00\x0f\xac\x12", 4)) return 1;
+    return 0;
+}
+
+static inline struct sheng_wifi_scan_metadata sheng_wifi_scan_inspect(
+    uint16_t caps, const uint8_t *ies, size_t length, struct sheng_wifi_scan_result *out)
+{
+    struct sheng_wifi_scan_metadata m = {0, (uint8_t)!!(caps & 0x10u), 0, 0};
+    if (out) out->rate_count = 0;
+    while (m.complete < length) {
+        const uint8_t id = ies[m.complete];
+        if (id == 48 || id == 68) m.protected_bss = 1;  // RSN or WAPI
+        if (length - m.complete < 2u) break;
+        const size_t n = ies[m.complete + 1];
+        const uint8_t *p = ies + m.complete + 2;
+        if (n > length - m.complete - 2) break;
+        if (id == 48 && sheng_wifi_rsn_has_owe(p, n)) m.owe = 1;
+        if (id == 221 && n >= 4) {
+            if (!memcmp(p, "\x00\x50\xf2\x01", 4)) m.protected_bss = 1;  // WPA
+            // An OWE transition marker can be present on either side.
+            // Do not copy, follow or substitute the peer address or name.
+            if (n >= 11 && !memcmp(p, "\x50\x6f\x9a\x1c", 4) && p[10] <= 32 && 11u + p[10] <= n)
+                m.transition = 1;
+        }
+        if (out && (id == 1 || id == 50)) {
+            for (size_t i = 0; i < n && out->rate_count < 15; ++i) {
+                const uint8_t half_mbps = p[i] & 0x7fu;
+                if (half_mbps >= 2 && half_mbps <= 108) out->rates[out->rate_count++] = half_mbps / 2;
+            }
+        }
+        m.complete += n + 2;
+    }
+    return m;
+}
+
 // When a network heard age_ms ago was heard; now_ns is the clock that counts sleep, read at the hand-out.
 static inline uint64_t sheng_wifi_scan_timestamp(uint64_t now_ns, uint32_t age_ms)
 {

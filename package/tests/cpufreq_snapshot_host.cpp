@@ -184,6 +184,7 @@ static int gBrightSaveBootArg = -1;
 static uint64_t gThermalSampleNsOverride = 0;
 static uint32_t gThermalPeriodMs = 100;
 static bool gThermalFreezeSampleNs = false;
+static uint32_t gThermalPartial = 0;
 static int32_t gThermalGpuMc = kThermalNone;
 static int32_t gThermalMemMc = kThermalNone;
 static uint32_t gThermalPressureLevel = 0;
@@ -198,6 +199,7 @@ extern "C" bool sheng_thermal_boost_snapshot(ShengThermalBoostSnapshot *out) {
     out->period_ms = gThermalPeriodMs;
     out->sample_count = native_thermal_info[1] ? native_thermal_info[1] : 1u;
     out->over_any = (native_thermal_over[0] | native_thermal_over[1] | native_thermal_over[2]) != 0 ? 1u : 0u;
+    out->over_any |= gThermalPartial;
     for (unsigned d = 0; d < 3; ++d) {
         out->cpu_mc[d] = native_thermal_now[d];
         out->lmh_pending[d] = native_thermal_lmh[d][7];
@@ -877,11 +879,11 @@ static int boostThermalGateTest() {
     CHECK(field(lineFor(text, "d2 "), "vote_khz") == 960000);
     gWindows[2][0x20 / 4] = 50;
 
-    // 9. Over-temp status bit -> immediate drop.
+    // 9. Over-temp status bit applies the existing 75% ceiling on the first vote.
     native_thermal_over[0] = 1;
     text = runOne({100, 100, 100, 100, 100, 100, 100, 950});
     CHECK(field(lineFor(text, "d2 "), "boost_active") == 0);
-    CHECK(field(lineFor(text, "d2 "), "vote_khz") == 768000);
+    CHECK(field(lineFor(text, "d2 "), "vote_khz") == 576000);
 
     // 10. Over-temp clears -> re-enters boost, then hardware state throttles (<80% of vote) -> immediate drop.
     native_thermal_over[0] = 0;
@@ -1418,6 +1420,107 @@ static int sleepQuiesceTest() {
     CHECK(gDomain[0].votedKHz == 768000 && gDomain[1].votedKHz == 300000 && gDomain[2].votedKHz == 300000);
     CHECK(gL3.votedKHz == 300000 && gMemBcm.tier == 0 && !hostSharedHeld);
 
+    sheng_system_sleeping = 0;
+    gMemBcm = {};
+    cleanup();
+    return 0;
+}
+
+static int thermalLossTest() {
+    initSm8550Windows();
+    configure(4, 0, 0, 1, 95, 92);
+    sheng_thermal_pressure_level = 4;
+    sheng_cpufreq_probe();
+    std::vector<uint32_t> rsc;
+    setupFakeMemBcm(rsc);
+    auto run = [](unsigned steps) {
+        gBusySchedule.assign(steps, {950, 950, 950, 950, 950, 950, 950, 950});
+        gSleepCalls = 0;
+        try { governorThread(nullptr, 0); CHECK(false); }
+        catch (const StopSampler &) {}
+        gOnSleepStep = nullptr;
+    };
+    // Fused emergency pressure is authoritative even before the first TSENS snapshot.
+    run(1);
+    CHECK(gDomain[0].votedKHz == 768000 && gDomain[1].votedKHz <= 1401600 && gDomain[2].votedKHz <= 1497600);
+    CHECK(gL3.votedKHz == 300000 && gMemBcm.tier == 0);
+
+    sheng_thermal_pressure_level = 0;
+    native_thermal_info[0] = 2;
+    for (unsigned g = 0; g < 8; ++g) native_thermal_now[g] = 60000;
+    // A snapshot can carry a stricter pressure than the live word. Include L3 and bandwidth.
+    gThermalPressureLevel = 3;
+    run(1);
+    CHECK(gL3.votedKHz == 300000 && gMemBcm.tier == 0);
+    CHECK(field(lineFor(snapshot(), "version="), "thermal_level") == 3);
+    gThermalPressureLevel = 0;
+
+    // The first hot sample must override normal load hysteresis in the same governor window.
+    native_thermal_now[1] = 106000;
+    native_thermal_now[2] = 107000;
+    run(1);
+    CHECK(gDomain[1].votedKHz <= 1822080 && gDomain[2].votedKHz <= 1946880);
+    // Fresh d1 + missing d2 must allow d1 to recover without relaxing d2.
+    gOnSleepStep = [](size_t step) {
+        if (step == 1) {
+            native_thermal_now[1] = 60000;
+            native_thermal_now[2] = THERMAL_NONE;
+        }
+    };
+    run(3);
+    CHECK(gDomain[1].votedKHz >= 2803200 && gDomain[2].votedKHz <= 1946880);
+    // A surviving cool core cannot replace the missing hotspot. A hotter survivor still counts.
+    native_thermal_now[2] = 107000;
+    gOnSleepStep = [](size_t step) {
+        if (step == 1) {
+            gThermalPartial = THERMAL_PARTIAL_GROUP(THERMAL_GROUP_CPU_D2);
+            native_thermal_now[2] = 60000;
+        }
+    };
+    run(3);
+    CHECK(gDomain[2].votedKHz <= 1946880);
+    run(1);
+    CHECK(gDomain[2].votedKHz <= 1800000 && gBoostThermalLatched[2]);
+    gThermalPartial = 0;
+    native_thermal_now[2] = 60000;
+    run(1);
+    CHECK(gDomain[2].votedKHz == 3187200);
+
+    // A fresh sample with a missing DDR sensor is not a cool DDR sample.
+    gThermalMemMc = 90000;
+    gOnSleepStep = [](size_t step) { if (step == 1) gThermalMemMc = THERMAL_NONE; };
+    run(3);
+    CHECK(gMemThermalActive && gDomain[2].votedKHz <= 2545920);
+    gThermalMemMc = 84999;
+    run(1);
+    CHECK(!gMemThermalActive && gDomain[2].votedKHz == 3187200);
+    // A stale sampler falls back to the existing Low Power limits without changing the user setting.
+    sheng_power_mode = SHENG_PM_HIGH_POWER;
+    gThermalFreezeSampleNs = true;
+    gThermalSampleNsOverride = nsForRaw(mach_absolute_time());
+    gAbsTime.fetch_add(rawForNs(2100000000ull), std::memory_order_relaxed);
+    run(1);
+    CHECK(sheng_power_mode == SHENG_PM_HIGH_POWER && sheng_sched_low_power);
+    CHECK(gDomain[1].votedKHz <= 1600000 && gDomain[2].votedKHz <= 1800000 && gMemBcm.tier <= 1);
+    gThermalFreezeSampleNs = false;
+    run(1);
+    CHECK(!sheng_sched_low_power && gDomain[2].votedKHz == 3187200);
+    for (unsigned d = 0; d < 3; ++d) native_thermal_now[d] = THERMAL_NONE;
+    run(1);
+    CHECK(sheng_sched_low_power && gDomain[2].votedKHz <= 1800000 && gMemBcm.tier <= 1);
+    for (unsigned d = 0; d < 3; ++d) native_thermal_now[d] = 60000;
+    run(1);
+    CHECK(!sheng_sched_low_power && gDomain[2].votedKHz == 3187200);
+    // A sleep transition inside IOSleep cannot let this iteration overwrite the PM quiesce.
+    const auto sequence = gSnapshot.sequence;
+    gOnSleepStep = [](size_t step) {
+        if (step == 0) {
+            sheng_system_sleeping = 1;
+            sheng_cpufreq_sleep_quiesce();
+        }
+    };
+    run(1);
+    CHECK(gSnapshot.sequence == sequence && gDomain[2].votedKHz == 300000 && gMemBcm.tier == 0);
     sheng_system_sleeping = 0;
     gMemBcm = {};
     cleanup();
@@ -2847,6 +2950,7 @@ int main(int argc, char **argv) {
     else if (scenario == "thermal-derating") result = thermalDeratingTest();
     else if (scenario == "sleep-quiesce") result = sleepQuiesceTest();
     else if (scenario == "ack-thermal-policy") result = ackThermalPolicyTest();
+    else if (scenario == "thermal-loss") result = thermalLossTest();
     else if (scenario == "e-headroom-policy") result = eHeadroomPolicyTest();
     else if (scenario == "gold-shed-policy") result = goldShedPolicyTest();
     else if (scenario == "desktop-framing-no-choke") result = desktopFramingNoChokeTest();

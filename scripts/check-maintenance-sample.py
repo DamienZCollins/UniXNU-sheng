@@ -45,7 +45,7 @@ charger-auth: state=1 valid=abcd
 charger-pd: id=PRIVATE svid=deadbeef
 charger-thermal: fl=1f00007 v=40578 q=34000 c=39100 w=30700 chg=32100 usb=31000 lvl=f9900 fcc=10000/8500 sets=4/3 res=0/0 fault=24 ticks=11
 other: temp=12345 pct=5 ssid=PRIVATE"""
-AKS = """enabled=1 stage=4 lock_state=4 per_user_not_found=0 opens=11 refused_opens=0 calls=12 user_calls=10 overflow_calls=0 last_overflow_sel=0x0
+AKS = """enabled=1 stage=3 lock_state=4 per_user_not_found=0 opens=11 refused_opens=0 calls=12 user_calls=10 overflow_calls=0 last_overflow_sel=0x0
 selectors: 15:9:0x0
 recent: 123:pid=4821:sel=1:in=PRIVATE"""
 DISPLAY = """[disp clock] uptime_us=45000 mach_abs=234000
@@ -102,6 +102,16 @@ check("temp_age_ms=unknown temp_status=unknown charge_inhibited=unknown",
       charger=CHARGER.replace("1500 inhibited=0", "-1 inhibited=-1"))
 for age, status in ((0, "fresh"), (25000, "fresh"), (25001, "stale")):
     check(f"temp_status={status}", charger=CHARGER.replace("1500 inhibited", f"{age} inhibited"))
+for unknown in ("0", "1", "-1"):
+    check("pct=unknown", "temp_status=fresh charge_inhibited=unknown", "charger: on=1",
+          charger=CHARGER.replace("pct=59", "pct=-1").replace("inhibited=0", "inhibited=" + unknown))
+for pct in (0, 100):
+    check(f"battery: st=4 pct={pct} ", charger=CHARGER.replace("pct=59", f"pct={pct}"))
+for pct in (-2, 101):
+    check("charger_diag=invalid", error=True, charger=CHARGER.replace("pct=59", f"pct={pct}"))
+check("pct=unknown", "charge_inhibited=unknown", "temp_status=fresh",
+      charger=CHARGER.replace("valid=ffffffff", "valid=fb").replace("pct=59", "pct=0"))
+check("pct=59", "charge_inhibited=0", charger=CHARGER.replace("valid=ffffffff", "valid=1e0fb"))
 unplugged = CHARGER.replace("fl=17", "fl=11").replace("on=1", "on=0").replace("ma=83", "ma=-83")
 for age, status in ((80000, "fresh"), (80001, "stale")):
     check(f"temp_status={status}", "smart_configured=1", "charge_inhibited=0",
@@ -138,13 +148,19 @@ for field, label in (("charger", "charger_diag"), ("limit", "user_charge_limit")
 check("pmset: source=Battery pct=59 state=discharging",
       pmset_data=PMSET.replace("AC", "Battery").replace("charging", "discharging"))
 check("pmset: source=AC pct=100 state=not charging", pmset_data=PMSET.replace("59%; charging", "100%; not charging"))
+attached = PMSET.split("59%;")[0] + "55%; AC attached; not charging present: true"
+check("pmset: source=AC pct=55 state=not charging", pmset_data=attached)
+check("pmset=invalid", error=True, pmset_data=attached.replace("AC Power", "Battery Power"))
+check("pmset=invalid", error=True, pmset_data=attached.replace("true", "PRIVATE"))
 check("pmset=invalid", error=True, pmset_data=PMSET.replace("59%", "101%"))
 check("pmset=invalid", "macOS=invalid", CPU, pmset_data="PRIVATE\n59%; charging",
       build_version="26C5035r PRIVATE", error=True)
 check("aks_diag=invalid", "disp_diag=invalid", CPU, aks="", display="no rows", error=True)
 check("aks_diag=invalid", "disp_diag=invalid", CPU, aks=AKS.replace("calls=12", "calls=-1"),
       display=DISPLAY.replace("[touch state]", "[other]"), error=True)
-check("aks_diag=invalid", "disp_diag=invalid", CPU, aks=AKS.replace("stage=4", "stage=0 stage=4"),
+check("aks_diag=invalid", CPU, aks=AKS.replace("stage=3", "stage=4"), error=True)
+check("aks_diag=invalid", CPU, aks=AKS.replace("lock_state=4", "lock_state=8"), error=True)
+check("aks_diag=invalid", "disp_diag=invalid", CPU, aks=AKS.replace("stage=3", "stage=0 stage=3"),
       display=DISPLAY + "\n" + DISPLAY, error=True)
 for samples in (SAMPLES.rsplit("\n", 1)[0], SAMPLES + "\n4821 2", SAMPLES.replace(" 1.0", " PRIVATE")):
     check("WindowServer=invalid", error=True, samples=samples, missing=(CPU,))

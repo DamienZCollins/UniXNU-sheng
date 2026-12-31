@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "../WifiLogExport.h"
+#include "../WifiJoinHistory.h"
 
 static unsigned checks;
 #define CHECK(x) do {if (!(x)) {fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #x); exit(1);} ++checks;} while (0)
@@ -63,6 +64,30 @@ static void the_buffer_bounds_the_output(void)
     CHECK(n == strlen("0 6 line 0\n1 6 line 1\n"));   // whole lines only
 }
 
+static void join_events_survive_scan_churn(void)
+{
+    struct sheng_join_history h = {0};
+    struct sheng_join_snapshot snap = {0};
+    CHECK(sheng_join_read(&h, &snap) && !snap.count && !snap.dropped);
+    sheng_join_record_event(&h, UINT32_MAX, JoinRequest, 656, 0, 0, 0);
+    for (unsigned i=0; i<1000; ++i) write_lines(i,i+1);
+    sheng_join_record_event(&h, UINT32_MAX + 10001ull, JoinCancel, 3, 1, 2, 0);
+    CHECK(sheng_join_read(&h,&snap) && snap.count==2);
+    CHECK(snap.rows[0].time_ms==UINT32_MAX && snap.rows[0].a==656);
+    CHECK(snap.rows[1].time_ms==10000 && snap.rows[1].event==JoinCancel);
+    h.busy=1;
+    sheng_join_record_event(&h, 0, JoinLost, 7, 0, 0, 0);
+    CHECK(!sheng_join_read(&h,&snap));
+    h.busy=0;
+    CHECK(sheng_join_read(&h,&snap) && snap.count==2 && snap.dropped==1);
+    for(unsigned i=0;i<1000;++i) sheng_join_record_event(&h,i,JoinProgress,i,0,0,0);
+    CHECK(sheng_join_read(&h,&snap) && snap.count==ShengWifiHistorySize && snap.dropped==1);
+    for(unsigned i=0;i<snap.count;++i) {
+        CHECK(snap.rows[i].time_ms==1000-ShengWifiHistorySize+i);
+        CHECK(snap.rows[i].a==snap.rows[i].time_ms && snap.rows[i].event==JoinProgress);
+    }
+}
+
 int main(void)
 {
     empty_ring_gives_nothing();
@@ -70,6 +95,7 @@ int main(void)
     after_it_wrapped_oldest_first();
     an_unterminated_line_is_cut();
     the_buffer_bounds_the_output();
+    join_events_survive_scan_churn();
     printf("checks %u\n", checks);
     return 0;
 }

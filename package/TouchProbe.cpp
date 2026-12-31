@@ -21,6 +21,15 @@
 #include "AppsSmmuLock.h"
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 #include <IOKit/pwr_mgt/RootDomain.h>
+#include "TouchPen.h"
+#include "TouchPenStroke.h"
+extern "C" {
+bool native_hid_pen_report(int x,int y,unsigned pressure,unsigned flags,int tx,int ty) __attribute__((weak_import));
+int sheng_pen_hid_report(int x,int y,unsigned pressure,unsigned flags,int tx,int ty) __attribute__((weak_import));
+int sheng_pen_hid_active(void) __attribute__((weak_import));
+uint32_t sheng_pen_hid_event_count(void) __attribute__((weak_import));
+bool native_hid_pen_ble_sample(uint32_t *pressure,uint64_t *pressureTime,uint32_t *buttons) __attribute__((weak_import));
+}
 #endif
 extern "C" {
 #include "GeniSpi.h"
@@ -28,6 +37,7 @@ extern "C" {
 #include "NvtTouchCore.h"
 #include "TouchBoard.h"
 #include "TouchLid.h"
+#include "ShengRotation.h"
 #include "TouchWake.h"
 #include "TouchDoze.h"
 #include "TouchTrace.h"
@@ -388,18 +398,33 @@ void publish(unsigned count, const nvt_contact *c) {
     case TouchLidPass: break;
     }
     int ids[NVT_SLOTS], xs[NVT_SLOTS], ys[NVT_SLOTS];
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    // One angle for the entire HID snapshot. WindowServer normally rotates
+    // this digitizer, so only an explicit compensation lease changes it.
+    const uint32_t degrees = sheng_touch_rotation();
+#endif
     for (unsigned i = 0; i < count && i < NVT_SLOTS; ++i) {
-        ids[i] = c[i].tracking_id; xs[i] = c[i].x; ys[i] = c[i].y < 0 ? c[i].y : (20319 - (c[i].y > 20319 ? 20319 : c[i].y));
+        // Panel photograph (v94): X is correct and Y is mirrored.
+        ids[i] = c[i].tracking_id;
+        xs[i] = c[i].x;
+        ys[i] = c[i].y < 0 ? c[i].y : (20319 - (c[i].y > 20319 ? 20319 : c[i].y));
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+        if (degrees && xs[i] >= 0 && ys[i] >= 0) {
+            uint32_t x = static_cast<uint32_t>(xs[i]), y = static_cast<uint32_t>(ys[i]);
+            sheng_rotate_xy(degrees, NVT_LONG_AXIS_MAX - 1u, NVT_SHORT_AXIS_MAX - 1u, &x, &y);
+            xs[i] = static_cast<int>(x);
+            ys[i] = static_cast<int>(y);
+        }
+#endif
     }
     trackStrokes(count < NVT_SLOTS ? count : NVT_SLOTS, ids, xs, ys);
     native_touch_seq = native_touch_seq + 1;
     __asm__ volatile("dmb ish" ::: "memory");
     native_touch_count = count;
     for (unsigned i = 0; i < count && i < NVT_SLOTS; ++i) {
-        native_touch_xs[i] = c[i].x;
-        // Panel photograph (v94): X is correct and Y is mirrored, so publish Y from the other edge (axis maximum 20320).
-        native_touch_ys[i] = c[i].y < 0 ? c[i].y : (20319 - (c[i].y > 20319 ? 20319 : c[i].y));
-        native_touch_ids[i] = c[i].tracking_id;
+        native_touch_xs[i] = xs[i];
+        native_touch_ys[i] = ys[i];
+        native_touch_ids[i] = ids[i];
     }
     __asm__ volatile("dmb ish" ::: "memory");
     native_touch_seq = native_touch_seq + 1;
@@ -704,6 +729,72 @@ static void touchIrq(void *) {
 }
 // Display standby TDDI guard: non-blocking signal from ShengDisplayStandby after 0x11 -> 0x29 wake.
 extern "C" { volatile uint32_t native_touch_wake_diag[6]; }
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+extern "C" {
+volatile uint32_t sheng_pen_tip_down = 180u;
+volatile uint32_t sheng_pen_tip_up = 80u;
+volatile uint32_t sheng_pen_ble_stale_ms = 360u;
+volatile uint32_t sheng_pen_tap_slop = 90u;
+volatile uint32_t sheng_pen_str_min = 700u;
+volatile uint32_t sheng_pen_lift_drop = 55u;
+volatile uint32_t sheng_pen_pscale = 1u;
+volatile uint32_t sheng_pen_tilt_scale = 2u;
+volatile uint32_t sheng_pen_pmax = 4095u;
+volatile uint32_t sheng_pen_barrel_btns = 0u;
+volatile uint32_t sheng_pen_hover_move = 0u;
+volatile uint32_t sheng_pen_pre_anchor_str = 850u;
+volatile uint32_t sheng_pen_filt_min_mhz = 2500u;
+volatile uint32_t sheng_pen_filt_beta = 150u;
+volatile uint32_t sheng_pen_decode_min = static_cast<uint32_t>(shengPen::defaultDecodeMin);
+}
+namespace {
+struct PenDiagState {
+    volatile uint32_t mode, model, frames1d, decoded, palmDrop;
+    volatile uint32_t hidFailures, bleAttached, bleReports;
+    volatile uint64_t lastPoll;
+    volatile int32_t cmdRc;
+} gPenDiag;
+static inline uint64_t penTicksToNs(uint64_t ticks) {
+    uint64_t ns = 0;
+    if (ticks) absolutetime_to_nanoseconds(ticks, &ns);
+    return ns;
+}
+}
+// Only the touch worker samples the BLE device. Reading diagnostics must
+// never enter a HID workloop or reveal position, key values or reports.
+static void penLinkObserved(bool connected, uint64_t reportNs) {
+    static uint64_t lastReportNs;
+    if (!connected) lastReportNs = 0;
+    if (connected && reportNs && reportNs > lastReportNs) {
+        lastReportNs = reportNs;
+        __atomic_add_fetch(&gPenDiag.bleReports, 1u, __ATOMIC_RELAXED);
+    }
+    __atomic_store_n(&gPenDiag.bleAttached, connected ? 1u : 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&gPenDiag.lastPoll, mach_absolute_time(), __ATOMIC_RELEASE);
+}
+extern "C" size_t sheng_pen_diag_format(char *buf, size_t cap) {
+    if (!buf || !cap) return 0;
+    const uint32_t mode = __atomic_load_n(&gPenDiag.mode, __ATOMIC_RELAXED);
+    if (!mode) { buf[0] = '\0'; return 0; }
+    const uint64_t last = __atomic_load_n(&gPenDiag.lastPoll, __ATOMIC_ACQUIRE);
+    const uint64_t now = mach_absolute_time();
+    const bool fresh = last && now >= last && penTicksToNs(now - last) <= 2000000000ull;
+    const uint32_t ble = fresh ? __atomic_load_n(&gPenDiag.bleAttached, __ATOMIC_RELAXED) : 2u;
+    const uint32_t svcOn = (&sheng_pen_hid_active && sheng_pen_hid_active()) ? 1u : 0u;
+    const uint32_t svcEv = &sheng_pen_hid_event_count ? sheng_pen_hid_event_count() : 0u;
+    int n = snprintf(buf, cap,
+        "version=1 mode=%u m=%u cmd=%d svc=%u ev=%u f1d=%u dec=%u ble=%u r5=%u palm=%u failed=%u",
+        mode, __atomic_load_n(&gPenDiag.model, __ATOMIC_RELAXED),
+        __atomic_load_n(&gPenDiag.cmdRc, __ATOMIC_RELAXED), svcOn, svcEv,
+        __atomic_load_n(&gPenDiag.frames1d, __ATOMIC_RELAXED),
+        __atomic_load_n(&gPenDiag.decoded, __ATOMIC_RELAXED), ble,
+        __atomic_load_n(&gPenDiag.bleReports, __ATOMIC_RELAXED),
+        __atomic_load_n(&gPenDiag.palmDrop, __ATOMIC_RELAXED),
+        __atomic_load_n(&gPenDiag.hidFailures, __ATOMIC_RELAXED));
+    if (n <= 0 || (size_t)n >= cap) { buf[0] = '\0'; return 0; }
+    return (size_t)n;
+}
+#endif
 // [0] processed frames with fingers, [1] frames that only collected the reference, [2] frames suppressed as a palm.
 extern "C" { volatile uint32_t native_touch_detect[3]; }
 // The interrupt line now: 0 low, 1 high, 2 before the pin is mapped.
@@ -863,13 +954,35 @@ static void touchThread(void *, wait_result_t) {
         r = nvt_download_firmware(&s->chip, &fw);
         if (r) {fail(9, r); rows(*s); break;}
         mark(*s, 10);
+        // touch-pen-init: 0 (default) = M80p active stylus init (0x04=0x01 + {0x7b, model}, skip 0x0f=1 Game Mode);
+        // 1 = optional A/B toggle that also enables Game Mode (0x0f=1) while awake.
+        unsigned penMode = 0, penInit = 0, penModel = 1;
+        (void)penModel;
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+        PE_parse_boot_argn("touch-pen", &penMode, sizeof penMode);
+        if (penMode > 6u) penMode = 0u;
+        PE_parse_boot_argn("touch-pen-init", &penInit, sizeof penInit);
+        if (penInit > 1u) penInit = 0u;
+        PE_parse_boot_argn("touch-pen-model", &penModel, sizeof penModel);
+        if (penModel == 0u || penModel > 255u) penModel = 1u;
+        __atomic_store_n(&gPenDiag.mode, penMode, __ATOMIC_RELEASE);
+        __atomic_store_n(&gPenDiag.model, penModel, __ATOMIC_RELEASE);
+        const unsigned requestedPenMode = penMode;
+        int penInitRc = 0;
+#endif
         struct nvt_fw_info info;
-        r = nvt_start_scanning(&s->chip, &info);
+        r = nvt_start_scanning_ex(&s->chip, &info, penMode == 0u ? 1 : 0);
         s->vals[18] = info.fw_ver;
         s->vals[19] = info.pid;
         s->vals[20] = info.x_num;
         s->vals[21] = info.y_num;
         if (r && r != NVT_ERR_FW) {fail(10, r); rows(*s); break;}
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+        if (penMode != 0u) {
+            penInitRc = nvt_set_pen_mode(&s->chip, static_cast<uint8_t>(penModel));
+            IOLog("[sheng-pen] init mode=%u init=%u model=%u rc=%d\n", penMode, penInit, penModel, penInitRc);
+        }
+#endif
         s->core = static_cast<struct nvt_touch_core *>(IOMalloc(sizeof *s->core));
         if (!s->core) {fail(11, -12); break;}
         nvt_touch_reset(s->core);
@@ -904,14 +1017,113 @@ static void touchThread(void *, wait_result_t) {
         constexpr bool highResponse = false;
 #endif
         if (!armTouchIrq(*s)) {fail(11, -6); break;}
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+        penStroke::StrokeState penStrokeState = {};
+        shengPen::PalmCooldown penPalmCooldown = {};
+        uint64_t lastPenPollNs = 0;
+        unsigned penIdleBleDiv = 0;
+        bool reportedTip = false;
+        uint32_t positionAngle = 0, tiltAngle = 0;
+        const auto dispatchPenReport = [&](int x, int y, unsigned pressure, unsigned flags, int tx, int ty) -> bool {
+            shengPen::rotateReport(positionAngle, tiltAngle, x, y, tx, ty);
+            const bool sent = penMode >= 4u
+                ? (&sheng_pen_hid_report && sheng_pen_hid_report(x, y, pressure, flags, tx, ty) != 0)
+                : (&native_hid_pen_report && native_hid_pen_report(x, y, pressure, flags, tx, ty));
+            if (!sent) __atomic_add_fetch(&gPenDiag.hidFailures, 1u, __ATOMIC_RELAXED);
+            return sent;
+        };
+        const auto samplePenBle = [&](uint32_t &outP, uint64_t &outNs, uint32_t &outBtns, bool &outConn) {
+            uint32_t bp = 0, bb = 0;
+            uint64_t bticks = 0;
+            outConn = &native_hid_pen_ble_sample && native_hid_pen_ble_sample(&bp, &bticks, &bb);
+            outP = outConn ? bp : 0u;
+            outBtns = outConn ? bb : 0u;
+            outNs = outConn ? penTicksToNs(bticks) : 0ull;
+            penLinkObserved(outConn, outNs);
+        };
+        const auto emitPenOutput = [&](const penStroke::Output &out, uint32_t btns) {
+            if (out.action == penStroke::Action::None) return;
+            // Keep a stroke and its final up in one coordinate system even
+            // if the rotation agent changes its lease during the stroke.
+            if (!reportedTip && out.inRange) {
+                positionAngle = sheng_touch_rotation();
+                tiltAngle = sheng_display_rotation();
+            }
+            const unsigned flags = out.inRange ? (shengPen::inRange |
+                (out.tipDown ? shengPen::tip : 0u) | ((btns & 3u) << 2)) : 0u;
+            if (dispatchPenReport(out.x, out.y, out.pressure, flags, out.tx, out.ty)) {
+                reportedTip = out.tipDown;
+                if (out.inRange) touchTickleUserActivity();
+            } else {
+                // HID can close a partial report even on a failed drag.
+                // Unwind both sides, including on a failed up with no more IRQs.
+                (void)penStrokeState.releaseRange(penTicksToNs(mach_absolute_time()));
+                (void)dispatchPenReport(out.x, out.y, 0u, 0u, 0, 0);
+                reportedTip = false;
+            }
+        };
+        const auto loadPenStrokeConfig = [&]() -> penStroke::Config {
+            penStroke::Config cfg = {};
+            cfg.tipDownThresh = __atomic_load_n(&sheng_pen_tip_down, __ATOMIC_RELAXED);
+            cfg.tipUpThresh = __atomic_load_n(&sheng_pen_tip_up, __ATOMIC_RELAXED);
+            cfg.bleStaleMs = __atomic_load_n(&sheng_pen_ble_stale_ms, __ATOMIC_RELAXED);
+            cfg.tapSlopRaw = __atomic_load_n(&sheng_pen_tap_slop, __ATOMIC_RELAXED);
+            cfg.tipStrengthMin = __atomic_load_n(&sheng_pen_str_min, __ATOMIC_RELAXED);
+            cfg.liftStrengthDropPct = __atomic_load_n(&sheng_pen_lift_drop, __ATOMIC_RELAXED);
+            cfg.preAnchorStr = __atomic_load_n(&sheng_pen_pre_anchor_str, __ATOMIC_RELAXED);
+            cfg.filtMinMHz = __atomic_load_n(&sheng_pen_filt_min_mhz, __ATOMIC_RELAXED);
+            cfg.filtBeta = __atomic_load_n(&sheng_pen_filt_beta, __ATOMIC_RELAXED);
+            return cfg;
+        };
+        const auto releasePen = [&](uint64_t nowNs) {
+            emitPenOutput(penStrokeState.releaseRange(nowNs), 0u);
+        };
+#endif
         int appliedCharger = -1;
         int appliedResponse = -1;
-        bool fingerModeConfirmed = false;
+        bool fingerModeConfirmed = (penMode != 0u);
         unsigned busErrors = 0, badHeaders = 0, auxFrameRun = 0;
         uint64_t lastAuxResetTicks = 0;
-        const auto syncModes = [&]() {
-            const bool resting = touchResting();
-            if (!fingerModeConfirmed) {
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+        // The first command (0x04=1) can succeed even when the model
+        // command (0x7b) times out. Only an acknowledged pair enables HID.
+        constexpr unsigned kMaxPenAttempts = 4u;
+        uint64_t penReapplyBackoffTicks = 0;
+        nanoseconds_to_absolutetime(500000000ull, &penReapplyBackoffTicks);
+        uint64_t penRetryAt = 0;
+        unsigned penReapplyFails = 0;
+        bool penModeNeedsReapply = false;
+        bool penModeSyncedThisWake = false;
+        bool clearGameBeforePen = false;
+        const auto resetPenStream = [&]() {
+            if (penStrokeState.inRange) releasePen(penTicksToNs(mach_absolute_time()));
+            penPalmCooldown.reset();
+        };
+        const auto armPenReapply = [&]() {
+            if (requestedPenMode != 0u) {
+                penModeNeedsReapply = true;
+                penReapplyFails = 0u;
+                penRetryAt = 0;
+                penModeSyncedThisWake = false;
+            }
+        };
+        const auto penModeResult = [&](int rc) {
+            // Release through the original HID endpoint before changing mode.
+            if (rc) resetPenStream();
+            penMode = rc ? 0u : requestedPenMode;
+            fingerModeConfirmed = penMode != 0u;
+            appliedCharger = appliedResponse = -1;
+            if (rc) ++penReapplyFails;
+            penModeNeedsReapply = rc && penReapplyFails < kMaxPenAttempts;
+            penRetryAt = penModeNeedsReapply ? mach_absolute_time() + penReapplyBackoffTicks : 0;
+            __atomic_store_n(&gPenDiag.cmdRc, rc, __ATOMIC_RELEASE);
+        };
+        if (requestedPenMode) penModeResult(penInitRc);
+#endif
+        const auto syncResponse = [&](bool resting) {
+            // Restore matrix scans directly on a partial pen command. The
+            // model-select register itself may still be unresponsive.
+            if (penMode == 0u && !fingerModeConfirmed) {
                 const int rc = nvt_set_custom_cmd(&s->chip, 0x04, 0x00);
                 appliedCharger = appliedResponse = -1;
                 if (rc) return rc;
@@ -923,11 +1135,60 @@ static void touchThread(void *, wait_result_t) {
             const int active = highResponse && !resting;
             if (active == appliedResponse) return 0;
             int rc = nvt_set_custom_cmd(&s->chip, 0x01, active ? 1 : 2);
-            if (!rc) rc = nvt_set_custom_cmd(&s->chip, 0x0f, active ? 1 : 0);
+            bool gameMode = penMode == 0u || penInit == 1u;
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+            if (!rc && !active) armPenReapply();
+            // A transient fallback must not leave game mode enabled when
+            // the next pen command succeeds.
+            if (penModeNeedsReapply && !penInit) gameMode = false;
+#endif
+            if (!rc && (gameMode || !active)) {
+                rc = nvt_set_custom_cmd(&s->chip, 0x0f, active ? 1 : 0);
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+                if (requestedPenMode && !penInit && (active || !rc))
+                    clearGameBeforePen = active;
+#endif
+            }
             if (!rc) appliedResponse = active;
             return rc;
         };
-        const auto restoreScan = [&](bool reload) {
+        const auto syncModes = [&]() {
+            const bool resting = touchResting();
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+            if (!resting && penModeNeedsReapply && mach_absolute_time() >= penRetryAt) {
+                // A live scan can survive a display wake with the finger
+                // fallback's game mode still set. Restore the pen profile first.
+                int prc = 0;
+                if (clearGameBeforePen) {
+                    prc = nvt_set_custom_cmd(&s->chip, 0x0f, 0);
+                    if (!prc) clearGameBeforePen = false;
+                }
+                if (!prc) prc = nvt_set_pen_mode(&s->chip, static_cast<uint8_t>(penModel));
+                penModeResult(prc);
+                IOLog("[sheng-pen] requested=%u active=%u model=%u rc=%d failures=%u\n",
+                      requestedPenMode, penMode, penModel, prc, penReapplyFails);
+            }
+#endif
+            const int rc = syncResponse(resting);
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+            // The active scan command must also succeed. A partial start
+            // can leave the IRQ silent even after model selection succeeded.
+            if (penMode && !resting) {
+                if (rc) {
+                    penModeResult(rc);
+                    return syncResponse(touchResting());
+                }
+                penReapplyFails = 0;
+            }
+#endif
+            return rc;
+        };
+        const auto restoreScan = [&](bool reload, bool displayWake = false) {
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+            if (penMode != 0u) resetPenStream();
+#else
+            (void)displayWake;
+#endif
             if (hadContacts) {
                 publish(0, kNoContacts);
                 hadContacts = false;
@@ -936,12 +1197,26 @@ static void touchThread(void *, wait_result_t) {
             int rc = reload ? nvt_download_firmware(&s->chip, &fw) : 0;
             if (!rc) {
                 if (reload) native_touch_wake_diag[3] = native_touch_wake_diag[3] + 1;
-                rc = nvt_start_scanning(&s->chip, &info);
+                rc = nvt_start_scanning_ex(&s->chip, &info, penMode == 0u ? 1 : 0);
                 if (rc == NVT_ERR_FW) rc = 0;
             }
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+            // A display wake gets a fresh budget even after a finger-only
+            // fallback. An error recovery in that fallback must stay there.
+            if (reload && !rc) clearGameBeforePen = false;
+            if (rc) {
+                penMode = 0;
+                penModeNeedsReapply = false;
+                penRetryAt = 0;
+                if (requestedPenMode) __atomic_store_n(&gPenDiag.cmdRc, rc, __ATOMIC_RELEASE);
+            } else if (penMode != 0u || displayWake) {
+                armPenReapply();
+            }
+            penModeSyncedThisWake = displayWake && lidFeed.lifted && !touchResting();
+#endif
             lastCounter = 0xffffffffu;
             busErrors = badHeaders = auxFrameRun = 0;
-            fingerModeConfirmed = false;
+            fingerModeConfirmed = (penMode != 0u);
             appliedCharger = appliedResponse = -1;
             nvt_touch_reset(s->core);
             touch_doze_contact(&doze, mach_absolute_time());
@@ -953,14 +1228,50 @@ static void touchThread(void *, wait_result_t) {
         rows(*s);
         if (int rc = syncModes()) IOLog("sheng touch: scan setup rc=%d\n", rc);
         for (;;) {
-            // Pure IRQ wait: consume a pending event once; an IRQ arriving during SPI transfer
-            // sets the bit for the next iteration. Zero polling.
+            // A failed scan command can leave the controller silent. Wake
+            // for the next bounded retry even if there is no further IRQ.
             if (!__atomic_load_n(&gTouchWork, __ATOMIC_ACQUIRE)) {
-                assert_wait((event_t)&gTouchWork, THREAD_UNINT);
-                if (__atomic_load_n(&gTouchWork, __ATOMIC_ACQUIRE))
-                    clear_wait(current_thread(), THREAD_AWAKENED);
-                else thread_block(THREAD_CONTINUE_NULL);
+                uint64_t deadline = 0;
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+                if (penMode != 0u && penStrokeState.inRange) {
+                    const uint64_t nowTicks = mach_absolute_time();
+                    const uint64_t waitNs = penStrokeState.nextWaitNs(penTicksToNs(nowTicks));
+                    uint64_t waitTicks = 0;
+                    nanoseconds_to_absolutetime(waitNs ? waitNs : 1000000ull, &waitTicks);
+                    deadline = nowTicks + waitTicks;
+                }
+                if (penRetryAt && (!deadline || penRetryAt < deadline) && !touchResting())
+                    deadline = penRetryAt;
+#endif
+                const auto waiting = deadline ? assert_wait_deadline((event_t)&gTouchWork, THREAD_UNINT, deadline)
+                                              : assert_wait((event_t)&gTouchWork, THREAD_UNINT);
+                if (waiting == THREAD_WAITING) {
+                    if (__atomic_load_n(&gTouchWork, __ATOMIC_ACQUIRE))
+                        clear_wait(current_thread(), THREAD_AWAKENED);
+                    else thread_block(THREAD_CONTINUE_NULL);
+                }
             }
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+            if (penMode != 0u && penStrokeState.inRange) {
+                const uint64_t wakeNs = penTicksToNs(mach_absolute_time());
+                const uint64_t coordAge = wakeNs >= penStrokeState.lastCoordNs ? wakeNs - penStrokeState.lastCoordNs : 0;
+                const bool checkNow = penStrokeState.tipDown
+                    ? (coordAge >= penStroke::pressedWakePollNs &&
+                       (wakeNs < lastPenPollNs || wakeNs - lastPenPollNs >= 20000000ull))
+                    : (coordAge >= penStroke::hoverPositionAgeNs);
+                if (checkNow) {
+                    uint32_t bp = 0, bb = 0;
+                    uint64_t bns = 0;
+                    bool bconn = false;
+                    samplePenBle(bp, bns, bb, bconn);
+                    const uint64_t afterNs = penTicksToNs(mach_absolute_time());
+                    lastPenPollNs = afterNs;
+                    const penStroke::Config cfg = loadPenStrokeConfig();
+                    const auto out = penStrokeState.onTimeoutTick(afterNs, bp, bns, bconn, cfg);
+                    emitPenOutput(out, bb);
+                }
+            }
+#endif
             const uint32_t work = __atomic_exchange_n(&gTouchWork, 0u, __ATOMIC_ACQ_REL);
             if (work & TouchDisplayWake) {
                 native_touch_wake_diag[0] = native_touch_wake_diag[0] + 1;
@@ -977,7 +1288,7 @@ static void touchThread(void *, wait_result_t) {
                 native_touch_wake_diag[5] = winfo.fw_ver;
                 if (!touch_wake_scan_live(firmware, peeks, TOUCH_WAKE_PEEKS)) {
                     native_touch_wake_diag[2] = native_touch_wake_diag[2] + 1;
-                    native_touch_wake_diag[4] = static_cast<uint32_t>(restoreScan(true));
+                    native_touch_wake_diag[4] = static_cast<uint32_t>(restoreScan(true, true));
                     // A reload can leave a stale TLMM latch behind.
                     if (gTouchPin) {
                         gTouchPin[0xc / 4] = 0;
@@ -985,6 +1296,9 @@ static void touchThread(void *, wait_result_t) {
                     }
                 } else {
                     native_touch_wake_diag[1] = native_touch_wake_diag[1] + 1;
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+                    armPenReapply();
+#endif
                 }
                 // The interrupt is edge-triggered: a line that is already high gives no further edge, so read that frame now.
                 if ((rd32(s->tlmmIrq.va, 4) & 1) != 0) queueTouchWork(TouchFrameReady);
@@ -992,10 +1306,26 @@ static void touchThread(void *, wait_result_t) {
             }
             const auto lidAction = touch_lid_feed_step(&lidFeed, touchResting());
             if (lidAction == TouchLidLift) {
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+                if (penMode != 0u) resetPenStream();
+                penModeSyncedThisWake = false;
+#endif
                 publish(0, kNoContacts);
                 hadContacts = false;
                 native_touch_contacts = 0;
-            } else if (lidAction == TouchLidRebuild) {
+            }
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+            else if (lidAction == TouchLidSkip) {
+                penModeSyncedThisWake = false;
+            }
+#endif
+            else if (lidAction == TouchLidRebuild) {
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+                if (requestedPenMode != 0u) {
+                    if (penModeSyncedThisWake) penModeSyncedThisWake = false;
+                    else armPenReapply();
+                }
+#endif
                 nvt_touch_rebuild(s->core, NVT_REBUILD_LID);
                 native_touch_filter[1] = native_touch_filter[1] + 1;
                 lastCounter = 0xffffffffu;
@@ -1003,6 +1333,19 @@ static void touchThread(void *, wait_result_t) {
             }
             if ((work & (TouchPowerChanged | TouchDisplayWake | TouchLidChanged)) ||
                 lidAction == TouchLidLift || lidAction == TouchLidRebuild) syncModes();
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+            if (penModeNeedsReapply && !touchResting() && mach_absolute_time() >= penRetryAt)
+                (void)syncModes();
+            if (penReapplyFails == kMaxPenAttempts && !touchResting()) {
+                penReapplyFails = 0;
+                if (!fingerModeConfirmed || appliedResponse < 0) {
+                    // Even finger setup failed. Use the normal scan recovery once
+                    // in finger mode, without replenishing the pen budget.
+                    (void)restoreScan(true);
+                    continue;
+                }
+            }
+#endif
             if (!(work & TouchFrameReady)) continue;
             native_touch_cost[0] = native_touch_cost[0] + 1;
             do {
@@ -1036,14 +1379,14 @@ static void touchThread(void *, wait_result_t) {
                 const unsigned peekType = nvt_peek_type(pk);
                 const unsigned peekDataType = nvt_peek_data_type(pk);
                 native_touch_doze[3] = peekType;
-                if (lidFeed.lifted || peekDataType == NVT_DATA_TYPE_AUX) {
+                if (lidFeed.lifted || (peekDataType == NVT_DATA_TYPE_AUX && penMode == 0u)) {
                     busErrors = badHeaders = 0;
                     lastCounter = nvt_peek_counter(pk);
                     const unsigned filter = lidFeed.lifted ? 3 : 0;
                     native_touch_filter[filter] = native_touch_filter[filter] + 1;
                     if (lidFeed.lifted && peekDataType == NVT_DATA_TYPE_AUX) {
                         native_touch_filter[4] = native_touch_filter[4] + 1;
-                    } else if (!lidFeed.lifted && ++auxFrameRun >= 4) {
+                    } else if (!lidFeed.lifted && penMode == 0u && ++auxFrameRun >= 4) {
                         // Controller entered non-matrix 240 Hz auxiliary scan mode: force cmd 0x04=0
                         // (rate-limited to at most once per 500 ms) so finger frames immediately resume.
                         uint64_t nowTicks = mach_absolute_time(), minGap = 0;
@@ -1073,10 +1416,49 @@ static void touchThread(void *, wait_result_t) {
                 if (counter == lastCounter) break;
                 lastCounter = counter;
                 s->lastType = type;
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+                if (penMode != 0u && nvt_frame_data_type(s->frame) == NVT_DATA_TYPE_STYLUS) {
+                    __atomic_add_fetch(&gPenDiag.frames1d, 1u, __ATOMIC_RELAXED);
+                    uint32_t bp = 0, bb = 0;
+                    uint64_t bns = 0;
+                    bool bconn = false;
+                    samplePenBle(bp, bns, bb, bconn);
+                    const uint64_t sampleNs = penTicksToNs(mach_absolute_time());
+                    shengPen::Point pt = {};
+                    const bool wasInRange = penStrokeState.inRange;
+                    const penStroke::Config cfg = loadPenStrokeConfig();
+                    const int decodeMin = static_cast<int>(__atomic_load_n(&sheng_pen_decode_min, __ATOMIC_RELAXED));
+                    const bool decoded = shengPen::decode(s->frame + NVT_THP_HEADER_LEN, NVT_THP_PAYLOAD_LEN,
+                                                          wasInRange, pt, decodeMin);
+                    if (decoded) {
+                        __atomic_add_fetch(&gPenDiag.decoded, 1u, __ATOMIC_RELAXED);
+                        // Auxiliary packets without a position must not end a
+                        // finger gesture or keep extending palm suppression.
+                        if (hadContacts) {
+                            publish(0, kNoContacts);
+                            hadContacts = false;
+                            native_touch_contacts = 0;
+                        }
+                        const auto out = penStrokeState.onFrame(sampleNs, pt.x, pt.y, pt.tiltX, pt.tiltY, bp, bns, bconn, pt.tipStrength, cfg);
+                        emitPenOutput(out, bb);
+                        if (penStrokeState.inRange) penPalmCooldown.arm(sampleNs);
+                    } else if (wasInRange) {
+                        const auto out = penStrokeState.onMissedFrame(sampleNs, bp, bns, bconn, cfg);
+                        emitPenOutput(out, bb);
+                    }
+                    break;
+                }
+                if (penMode != 0u && !penStrokeState.inRange && (++penIdleBleDiv & 15u) == 0u) {
+                    uint32_t bp = 0, bb = 0;
+                    uint64_t bns = 0;
+                    bool bconn = false;
+                    samplePenBle(bp, bns, bb, bconn);
+                }
+#endif
                 if (type != 2 && type != 4) break;
                 if (nvt_frame_data_type(s->frame) == NVT_DATA_TYPE_AUX) {
                     native_touch_filter[0] = native_touch_filter[0] + 1;
-                    fingerModeConfirmed = false;
+                    if (penMode == 0u) fingerModeConfirmed = false;
                     break;
                 }
                 native_touch_valid = native_touch_valid + 1;
@@ -1087,7 +1469,6 @@ static void touchThread(void *, wait_result_t) {
                 for (unsigned q = 1; q < NVT_NODES; ++q) {if (matrix[q] < mn) mn = matrix[q]; if (matrix[q] > mx) mx = matrix[q];}
                 s->mn = mn; s->mx = mx;
                 // Real NT36532E capacitance matrix is centered near ~10000; reject corrupt non-matrix frames.
-                if (mn < 0 || mx > 25000) break;
                 if (mn < 0 || mx > 25000) {++s->bad; break;}
                 struct nvt_contact out[NVT_SLOTS];
                 native_touch_loop_step = 6;
@@ -1120,6 +1501,32 @@ static void touchThread(void *, wait_result_t) {
                 native_touch_frames = native_touch_frames + 1;
                 if (__atomic_load_n(&native_touch_snapshot_request, __ATOMIC_ACQUIRE)) takeDiagSnapshot(*s->core, matrix, type, n);
                 if (n > 0 || gScriptedDown) touch_doze_contact(&doze, mach_absolute_time());
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+                if (penMode != 0u && !gScriptedDown) {
+                    // A single intervening matrix is not a pen-up. Keep the
+                    // normal pressure and coordinate loss limits, but let a
+                    // real finger take over when the palm window expires.
+                    if (penStrokeState.inRange) {
+                        uint32_t bp = 0, bb = 0;
+                        uint64_t bns = 0;
+                        bool bconn = false;
+                        samplePenBle(bp, bns, bb, bconn);
+                        const uint64_t ns = penTicksToNs(mach_absolute_time());
+                        if (n > 0 && n < NVT_SLOTS && ns >= penPalmCooldown.untilNs) releasePen(ns);
+                        else emitPenOutput(penStrokeState.onMissedFrame(ns, bp, bns, bconn, loadPenStrokeConfig()), bb);
+                    }
+                    const uint64_t fNs = penTicksToNs(mach_absolute_time());
+                    if (penPalmCooldown.shouldDropFingerFrame(fNs, n, NVT_SLOTS)) {
+                        __atomic_store_n(&gPenDiag.palmDrop, penPalmCooldown.dropped, __ATOMIC_RELAXED);
+                        if (hadContacts) {
+                            publish(0, kNoContacts);
+                            hadContacts = false;
+                            native_touch_contacts = 0;
+                        }
+                        n = 0;
+                    }
+                }
+#endif
                 if (n > 0 || (n == 0 && !gScriptedDown)) {
                     native_touch_contacts = static_cast<uint32_t>(n);
                     if (n > 0) {native_touch_last_x = out[0].x; native_touch_last_y = out[0].y;}
@@ -1170,6 +1577,9 @@ static void touchThread(void *, wait_result_t) {
                     native_touch_doze[0] = native_touch_doze[0] + 1; native_touch_doze[2] = 0;
                     const bool success = nvt_set_custom_cmd(&s->chip, 0x01, 0x02) == 0;
                     touch_doze_result(&doze, now, success);
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+                    if (success) armPenReapply();
+#endif
                     if (!success) native_touch_doze[1] = native_touch_doze[1] + 1;
                 }
                 // Closed-lid and panel-off frames are never processed, so rate-limit doze retries while the controller streams.
@@ -1178,6 +1588,9 @@ static void touchThread(void *, wait_result_t) {
                     native_touch_doze[0] = native_touch_doze[0] + 1;
                     const bool success = nvt_set_custom_cmd(&s->chip, 0x01, 0x02) == 0;
                     touch_doze_result(&doze, now, success);
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+                    if (success) armPenReapply();
+#endif
                     if (!success) native_touch_doze[1] = native_touch_doze[1] + 1;
                 }
             }

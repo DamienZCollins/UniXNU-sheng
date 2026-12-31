@@ -33,7 +33,7 @@ with tempfile.TemporaryDirectory() as tmp:
 rate = (PACKAGE / 'ShengPanelRate.cpp').read_text()
 probe = body(rate, 'extern "C" void sheng_panel_rate_probe(')
 if not probe.index('PE_parse_boot_argn("panel-hz"') < probe.index('return;') < probe.index('IOMallocZero'):
-    fail('without panel-hz nothing may be allocated')
+    fail('without an explicit rate policy nothing may be allocated')
 if 'vsync != 60' not in probe:
     fail('panel-hz needs clients paced at 60 Hz')
 if '->flips' in rate or 'sheng_panel_rate_flip_lock' in rate:
@@ -47,13 +47,15 @@ startup = r'''
 #include <cstdint>
 using IOLock = int;
 using thread_t = int *;
-struct PanelRate { IOLock *lock; uint32_t want; struct { uint32_t want_hz; } shown; };
+struct PanelRate { IOLock *lock; uint32_t want; struct { uint32_t want_hz; } shown; bool adaptive; };
 static PanelRate *volatile gRate;
-static unsigned panel, vsync, failure, allocations, launches;
+static unsigned panel, vsync, automatic, failure, allocations, launches;
+static bool paired;
+static bool sheng_dpu9_cadence_supported() { return paired; }
 static int lock, threadHandle;
 #define IOLog(...) ((void)0)
 static int PE_parse_boot_argn(const char *key, unsigned *out, size_t) {
-    *out = strcmp(key, "vsync") ? panel : vsync;
+    *out = !strcmp(key, "panel-auto") ? automatic : strcmp(key, "vsync") ? panel : vsync;
     return *out != 0;
 }
 static void *IOMallocZero(size_t sz) { if (failure == 1) return nullptr; ++allocations; return calloc(1, sz); }
@@ -82,6 +84,19 @@ int main() {
     failure = 0;
     sheng_panel_rate_probe(); sheng_panel_rate_probe();
     assert(gRate && gRate->shown.want_hz == 60 && launches == 2 && allocations == 2);
+    IOLockFree(gRate->lock); IOFree(gRate, sizeof(PanelRate)); gRate = nullptr;
+    automatic = 1; vsync = 120;
+    sheng_panel_rate_probe(); /* conflicting boot arguments */
+    assert(!gRate && !allocations);
+    panel = 0;
+    sheng_panel_rate_probe(); /* no work-loop cadence bridge */
+    assert(!gRate && !allocations);
+    paired = true; vsync = 60;
+    sheng_panel_rate_probe();
+    assert(!gRate && !allocations);
+    vsync = 120;
+    sheng_panel_rate_probe();
+    assert(gRate && gRate->adaptive && gRate->want == 0 && allocations == 2);
     IOLockFree(gRate->lock); IOFree(gRate, sizeof(PanelRate)); gRate = nullptr;
 }
 '''

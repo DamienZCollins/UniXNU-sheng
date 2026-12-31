@@ -27,10 +27,20 @@
 #define SHENG_SLEEP_INTR_TARGET(cfg) (((cfg) >> 5) & 7u)
 #define SHENG_SLEEP_TARGET_AP 3u
 #define SHENG_SLEEP_POWER_BIT 0x80u
-// armcpu_sleep_stats.last_reason (ArmCpuSleep.h: ArmcpuWakeSource, ArmcpuWakeTimer, ArmcpuWakeStorm).
+// armcpu_sleep_stats.last_reason (ArmCpuSleep.h).
 #define SHENG_SLEEP_ARMCPU_SOURCE 1u
 #define SHENG_SLEEP_ARMCPU_TIMER 2u
 #define SHENG_SLEEP_ARMCPU_STORM 3u
+#define SHENG_SLEEP_ARMCPU_POWERDOWN 4u
+
+// CNTFRQ_EL0 supplies the 32-bit rate that ArmCpu uses. Keep the remainder
+// for rates not divisible by 1000. A zero or overflowing duration is unusable.
+static inline uint64_t sheng_sleep_counter_ms(uint64_t ticks, uint32_t hz)
+{
+    if (!hz) return 0;
+    const uint64_t seconds = ticks / hz, fraction = (ticks % hz) * 1000u / hz;
+    return seconds <= (UINT64_MAX - fraction) / 1000u ? seconds * 1000u + fraction : 0;
+}
 
 enum sheng_wake_source {ShengWakeNone, ShengWakeLid, ShengWakePower};
 
@@ -90,6 +100,8 @@ static inline const char *sheng_sleep_woke_by(uint32_t armcpu_reason, int source
     if (source == ShengWakeLid) return "lid";
     if (source == ShengWakePower) return "power";
     if (armcpu_reason == SHENG_SLEEP_ARMCPU_TIMER) return "timer";
+    // The reset path only samples pending SPIs. No pending SPI cannot prove a timer wake.
+    if (armcpu_reason == SHENG_SLEEP_ARMCPU_POWERDOWN) return "powerdown";
     return armcpu_reason == SHENG_SLEEP_ARMCPU_STORM ? "storm" : "nothing";
 }
 

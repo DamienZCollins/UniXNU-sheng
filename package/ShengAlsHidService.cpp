@@ -10,23 +10,42 @@
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/IOTimerEventSource.h>
 #include <IOKit/IODeviceTreeSupport.h>
+#include <IOKit/IOUserClient.h>
 #include <libkern/c++/OSData.h>
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSString.h>
 #include <kern/clock.h>
+#include <kern/thread.h>
 #include <mach/mach_time.h>
 #include <string.h>
 #include "ShengAlsHidCore.h"
+#include "ShengRotation.h"
 
 // [0] stage (0=off, 1=started, <0=err), [1] reports_in, [2] events_dispatched, [3] copy_events,
 // [4] report_interval_sets, [5] last_lux, [6] report_interval_us, [7] reserved
 extern "C" {
 volatile int32_t native_als_hid_stats[8];
+extern volatile int32_t native_dpu9_stats[8];
+uint32_t sheng_dpu9_warmth(uint32_t strength);
+uint32_t sheng_dpu9_tone_status(void);
 }
 
 class ShengAlsHidService;
 static ShengAlsHidService *volatile gAlsHidService = nullptr;
+// The registration lock outlives individual services. It closes the window
+// between lookup and retain without making the DSP thread take a work loop.
+static IOLock *gAlsRegistration = nullptr;
+static IOLock *alsRegistrationLock() {
+    IOLock *lock = __atomic_load_n(&gAlsRegistration, __ATOMIC_ACQUIRE);
+    if (lock) return lock;
+    IOLock *candidate = IOLockAlloc();
+    if (!candidate) return nullptr;
+    if (__atomic_compare_exchange_n(&gAlsRegistration, &lock, candidate, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        return candidate;
+    IOLockFree(candidate);
+    return lock;
+}
 
 class ShengAlsHidService : public IOHIDEventService {
     OSDeclareDefaultStructors(ShengAlsHidService)
@@ -134,34 +153,61 @@ public:
         setProperty("Orientation", 1ULL, 32);
         setProperty("Placement", 1ULL, 32);
         setProperty("ALSSensorType", 0ULL, 32);
+        setProperty(SHENG_ORIENTATION_KEY, static_cast<unsigned long long>(SHENG_ROTATION_UNKNOWN), 32);
+        setProperty(SHENG_ROTATION_SHOWN_KEY, 0ULL, 32);
+        setProperty(SHENG_ROTATION_TOUCH_KEY, 0ULL, 32);
+        // Desk checks for this capability before requesting the first CCT
+        // sample. 101 means no verified dual-panel latch has been observed.
+        setProperty(SHENG_WARMTH_STATUS_KEY, 101ULL, 32);
         publishContainerID();
 
         native_als_hid_stats[6] = static_cast<int32_t>(filter.report_interval_us);
-        __atomic_store_n(&gAlsHidService, this, __ATOMIC_RELEASE);
-        native_als_hid_stats[0] = 1;
-        return true;
+        IOLock *lock = alsRegistrationLock();
+        if (!lock) return false;
+        IOLockLock(lock);
+        const bool vacant = __atomic_load_n(&gAlsHidService, __ATOMIC_RELAXED) == nullptr;
+        if (vacant) {
+            __atomic_store_n(&gAlsHidService, this, __ATOMIC_RELEASE);
+            native_als_hid_stats[0] = 1;
+        }
+        IOLockUnlock(lock);
+        return vacant;
+    }
+
+    void unpublish() {
+        IOLock *lock = __atomic_load_n(&gAlsRegistration, __ATOMIC_ACQUIRE);
+        if (lock) {
+            IOLockLock(lock);
+            if (__atomic_load_n(&gAlsHidService, __ATOMIC_RELAXED) == this) {
+                __atomic_store_n(&gAlsHidService, nullptr, __ATOMIC_RELEASE);
+                (void)sheng_rotation_request(0u);
+                (void)sheng_ambient_request(0u);
+                native_als_hid_stats[0] = 0;
+            }
+            IOLockUnlock(lock);
+        }
+        // A retained sender may be entering onLuxSample now. Serialize
+        // removal with arming, then drain the timer outside both locks.
+        if (!stateLock) return;
+        IOLockLock(stateLock);
+        auto *timer = dispatchTimer;
+        dispatchTimer = nullptr;
+        pendingValid = false;
+        IOLockUnlock(stateLock);
+        if (timer) {
+            timer->cancelTimeout();
+            if (workLoop) workLoop->removeEventSource(timer);
+            timer->release();
+        }
     }
 
     void handleStop(IOService *provider) override {
-        ShengAlsHidService *expected = this;
-        (void)__atomic_compare_exchange_n(&gAlsHidService, &expected, nullptr, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
-        native_als_hid_stats[0] = 0;
-        if (dispatchTimer) {
-            dispatchTimer->cancelTimeout();
-            if (workLoop) workLoop->removeEventSource(dispatchTimer);
-            OSSafeReleaseNULL(dispatchTimer);
-        }
+        unpublish();
         IOHIDEventService::handleStop(provider);
     }
 
     void free() override {
-        ShengAlsHidService *expected = this;
-        (void)__atomic_compare_exchange_n(&gAlsHidService, &expected, nullptr, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
-        if (dispatchTimer) {
-            dispatchTimer->cancelTimeout();
-            if (workLoop) workLoop->removeEventSource(dispatchTimer);
-            OSSafeReleaseNULL(dispatchTimer);
-        }
+        unpublish();
         OSSafeReleaseNULL(transportStr);
         OSSafeReleaseNULL(manufacturerStr);
         OSSafeReleaseNULL(productStr);
@@ -188,6 +234,59 @@ public:
         const UInt32 interval = filter.report_interval_us;
         IOLockUnlock(stateLock);
         return interval;
+    }
+
+    // Console-only orientation heartbeat. Publish on the caller's thread,
+    // never allocate registry objects from a QRTR receive callback.
+    IOReturn setProperties(OSObject *properties) override {
+        auto *dict = OSDynamicCast(OSDictionary, properties);
+        const bool warmth = dict && dict->getObject(SHENG_WARMTH_KEY);
+        const bool ambient = dict && dict->getObject(SHENG_AMBIENT_KEY);
+        if (!dict || (!warmth && !ambient && !dict->getObject(SHENG_ROTATION_KEY)))
+            return IOHIDEventService::setProperties(properties);
+        const char *key = warmth ? SHENG_WARMTH_KEY : ambient ? SHENG_AMBIENT_KEY : SHENG_ROTATION_KEY;
+        auto *value = OSDynamicCast(OSNumber, dict->getObject(key));
+        if (dict->getCount() != 1u || !value ||
+            (warmth ? value->unsigned64BitValue() > 100u :
+             ambient ? value->unsigned64BitValue() > 2u : !sheng_rotation_command_valid(value->unsigned64BitValue())))
+            return kIOReturnBadArgument;
+        if (IOUserClient::clientHasPrivilege(current_task(), kIOClientPrivilegeAdministrator) != kIOReturnSuccess &&
+            IOUserClient::clientHasPrivilege(current_task(), "console") != kIOReturnSuccess)
+            return kIOReturnNotPrivileged;
+        lockForArbitration();
+        IOReturn result = kIOReturnNotReady;
+        // Serialize only lease mutations with unpublish. No DPU or registry
+        // operations may run while the registration lock is held.
+        IOLock *lock = __atomic_load_n(&gAlsRegistration, __ATOMIC_ACQUIRE);
+        bool accepted = false;
+        if (lock) {
+            IOLockLock(lock);
+            if (__atomic_load_n(&gAlsHidService, __ATOMIC_RELAXED) == this) {
+                accepted = warmth ? sheng_ambient_request(0u) :
+                    ambient ? sheng_ambient_request(value->unsigned32BitValue()) :
+                              sheng_rotation_request(value->unsigned32BitValue());
+            }
+            IOLockUnlock(lock);
+        }
+        if (accepted && warmth) {
+            const uint32_t status = sheng_dpu9_warmth(value->unsigned32BitValue());
+            result = setProperty(SHENG_WARMTH_STATUS_KEY, status, 32) ? kIOReturnSuccess : kIOReturnNoMemory;
+        } else if (accepted && ambient) {
+            const bool ok = setProperty(SHENG_AMBIENT_KELVIN_KEY, sheng_ambient_kelvin(), 32) &&
+                setProperty(SHENG_AMBIENT_TARGET_KEY, sheng_ambient_warmth(101u), 32) &&
+                setProperty(SHENG_WARMTH_STATUS_KEY, sheng_dpu9_tone_status(), 32);
+            result = ok ? kIOReturnSuccess : kIOReturnNoMemory;
+        } else if (accepted) {
+            const uint32_t latched = __atomic_load_n(&native_dpu9_stats[0], __ATOMIC_RELAXED) == 1
+                ? static_cast<uint32_t>(__atomic_load_n(&native_dpu9_stats[4], __ATOMIC_RELAXED)) : 0u;
+            const bool ok = setProperty(SHENG_ORIENTATION_KEY, sheng_orientation_read(), 32) &&
+                setProperty(SHENG_ROTATION_SHOWN_KEY, sheng_display_rotation(), 32) &&
+                setProperty(SHENG_ROTATION_TOUCH_KEY, sheng_touch_rotation(), 32) &&
+                setProperty(SHENG_ROTATION_LATCH_KEY, latched, 32);
+            result = ok ? kIOReturnSuccess : kIOReturnNoMemory;
+        }
+        unlockForArbitration();
+        return result;
     }
 
     IOReturn setSystemProperties(OSDictionary *properties) override {
@@ -226,13 +325,15 @@ public:
     }
 
     void onLuxSample(uint32_t mlux) {
-        if (!stateLock || !dispatchTimer) return;
+        if (!stateLock) return;
         IOLockLock(stateLock);
-        pendingMlux = mlux;
-        pendingValid = true;
+        if (dispatchTimer) {
+            pendingMlux = mlux;
+            pendingValid = true;
+            native_als_hid_stats[1] = native_als_hid_stats[1] + 1;
+            dispatchTimer->setTimeoutUS(1);
+        }
         IOLockUnlock(stateLock);
-        native_als_hid_stats[1] = native_als_hid_stats[1] + 1;
-        dispatchTimer->setTimeoutUS(1);
     }
 };
 
@@ -247,6 +348,13 @@ extern "C" int sheng_als_hid_active(void) {
 }
 
 extern "C" void sheng_als_hid_report_lux(uint32_t mlux) {
-    ShengAlsHidService *svc = __atomic_load_n(&gAlsHidService, __ATOMIC_ACQUIRE);
-    if (svc) svc->onLuxSample(mlux);
+    IOLock *lock = __atomic_load_n(&gAlsRegistration, __ATOMIC_ACQUIRE);
+    if (!lock) return;
+    IOLockLock(lock);
+    ShengAlsHidService *svc = __atomic_load_n(&gAlsHidService, __ATOMIC_RELAXED);
+    if (svc) svc->retain();
+    IOLockUnlock(lock);
+    if (!svc) return;
+    svc->onLuxSample(mlux);
+    svc->release();
 }

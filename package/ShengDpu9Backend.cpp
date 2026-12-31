@@ -28,6 +28,8 @@
 #include <string.h>
 
 #include "NativeDpuBackend.h"
+#include "ShengRotation.h"
+#include "display/ShengDpu9Warmth.h"
 #if defined(SHENG_DPU_PHYSICAL_DISPLAY) && SHENG_DPU_PHYSICAL_DISPLAY
 #include "display/ShengDpu9Motion.h"
 #endif
@@ -51,6 +53,9 @@ bool sheng_display_standby_mmio_ready(void) __attribute__((weak_import));
 bool sheng_display_standby_clocks_gated(void) __attribute__((weak_import));
 bool sheng_display_standby_mmio_enter(void) __attribute__((weak_import));
 void sheng_display_standby_mmio_exit(void) __attribute__((weak_import));
+#ifndef SHENG_DPU9_HOST_TEST
+int sheng_panel_rate_control(int set, int value);
+#endif
 }
 
 #ifndef SHENG_DPU9_HOST_TEST
@@ -632,6 +637,8 @@ struct ScanoutBusyTracker {
 
 struct Dpu9State {
     MmioOps io{};
+    sheng_warmth::State warmth{};
+    uint32_t manualWarmth = 0;
     sm8550_dpu9::PanelTopology topo{kShengPanelWidth, kShengPanelHeight, kShengPanelMixers};
     sm8550_dpu9::UbwcConfig ubwc{};
     sm8550_dpu9::UbwcErrorCounters ubwcErrors{};
@@ -718,6 +725,9 @@ struct Dpu9State {
 };
 
 Dpu9State gDpu9;
+// CTL1 borrows VIG2/3 as a pair. Serialized with all CTL0 plans by hwLock.
+constexpr uint32_t kDpScalerPipes = (1u << 2) | (1u << 3);
+static bool gDpScalerHeld;
 
 inline bool dpUsesDma45() {
     return (&sheng_dp_dpu_is_active != nullptr) && sheng_dp_dpu_is_active();
@@ -880,6 +890,7 @@ static void retireClearedSlotsLocked(Dpu9State &st, bool &wakeOut) {
 }
 
 static void completeLatchedCommitLocked(Dpu9State &st, bool &wakeOut) {
+    st.warmth.confirm(st.pendingFlushMask);
     if (st.blankPendingClear || st.stopPendingClear) {
         retireClearedSlotsLocked(st, wakeOut);
         return;
@@ -1222,6 +1233,7 @@ static bool validateAndPlan(const Dpu9State &st, const native_dpu::LayerDesc *la
         if (!sm8550_dpu9::rm::allocate(st.topo, active, geom, vid, caps, allowDma45, true, outPlan, st.srcSplit))
             return false;
     }
+    if (gDpScalerHeld && (outPlan.pipeMask & kDpScalerPipes)) return false;
     return withinLineLimits(layers, layerCount, outPlan);
 }
 
@@ -1924,8 +1936,12 @@ static bool dpu9Start(void *ctx, uint32_t width, uint32_t height, uint32_t hz) {
     // Preserve any unlatched stop/blank/present protection across restart: if hardware has
     // now latched the prior mask, retire/promote it; otherwise keep pendingFlushMask and
     // slot protection intact so present/poll cannot drop protection on a still-scanning buffer.
-    st->refreshHz = (hz == 60u || hz == 90u || hz == 120u || hz == 144u) ? hz : kShengDefaultHz;
+    // hz is the client's pace. It is not evidence of a physical mode
+    // switch. The stock handoff is 120 until the rate worker confirms it.
+    (void)hz;
+    st->refreshHz = kShengDefaultHz;
     st->started = true;
+    st->warmth.wake();
     st->hasLayout = false;
     if (st->stopNeedsDetach) {
         // Prior stop could not detach mixers while DISP_CC clocks were gated; starting resumes
@@ -2258,6 +2274,16 @@ static bool dpu9PresentWithBackground(void *ctx, const native_dpu::LayerDesc *la
     // the new buffer as busy before hardware can latch or read it.
     if (st->busy.arm(keys, keyCount)) wake = true;
     st->blankPendingClear = false;
+#ifndef SHENG_DPU9_HOST_TEST
+    const uint32_t target = sheng_ambient_warmth(st->manualWarmth);
+    if (target != st->warmth.requested) {
+        st->warmth.requested = target;
+        st->warmth.refused = false;
+    }
+#endif
+    const uint32_t colorFlush = activeLayers ? sheng_warmth::stage(st->io, st->warmth,
+        st->topo.mixers == kShengPanelMixers && st->topo.width == kShengPanelWidth &&
+        st->topo.height == kShengPanelHeight) : 0u;
     st->io.barrier(st->io.cookie);
 
     if (reusePlan || move.valid() || videoMoves) {
@@ -2271,7 +2297,7 @@ static bool dpu9PresentWithBackground(void *ctx, const native_dpu::LayerDesc *la
 #else
         constexpr bool sameFetch = false;
 #endif
-        uint32_t flushMask = 0u;
+        uint32_t flushMask = colorFlush;
         for (unsigned i = 0; i < plan.count; ++i) {
             const auto &a = plan.items[i];
             if (a.rect != 0u) continue;
@@ -2311,7 +2337,7 @@ static bool dpu9PresentWithBackground(void *ctx, const native_dpu::LayerDesc *la
         armVideoLocked(*st, nextVideo);
         ++st->fastFlips;
     } else {
-        uint32_t extraFlush = 0u;
+        uint32_t extraFlush = colorFlush;
         cleanupRemovedPipes(*st, plan.pipeMask, plan.mrPipeMask, dpActive, extraFlush);
 
         // Pass 1: program all REC0 items (VIG + DMA) so YSTRIDE0[15:0] is finalized first.
@@ -2330,7 +2356,7 @@ static bool dpu9PresentWithBackground(void *ctx, const native_dpu::LayerDesc *la
 
         programCtl0Mixers(*st, plan, plan.count == 0u, backgroundArgb, extraFlush, nextVideo);
         // A pipe removed by this present still belongs to CTL_0 until routing latches.
-        st->usedPipeMask = plan.pipeMask | (st->usedPipeMask & kDma45PipeMask);
+        st->usedPipeMask = plan.pipeMask | (st->usedPipeMask & (kDma45PipeMask | kDpScalerPipes));
         st->usedMrMask = plan.mrPipeMask;
         ++st->fullPrograms;
     }
@@ -2419,6 +2445,7 @@ static bool dpu9Blank(void *ctx, bool blankOn) {
         mmio.release();
     } else {
         st->blanked = false;
+        st->warmth.wake();
         st->hasLayout = false; // force full re-program on next present
     }
     syncUbwcDiag();
@@ -2523,17 +2550,25 @@ static uint32_t dpu9ActiveScanoutKeys(void *ctx, native_dpu::SurfaceKey *outKeys
 
 static bool dpu9SetRefreshRate(void *ctx, uint32_t hz) {
     auto *st = static_cast<Dpu9State *>(ctx);
-    if (!st) return false;
+    if (!st || (hz != 60u && hz != 120u)) return false;
     hwLock();
-    const bool ok = st->started && (hz == 60u || hz == 90u || hz == 120u || hz == 144u);
-    if (ok) st->refreshHz = hz;
+    const bool running = st->started && !st->blanked;
     hwUnlock();
-    return ok;
+    if (!running) return false;
+#ifndef SHENG_DPU9_HOST_TEST
+    // Acceptance queues the request. getRefreshRate reports confirmation.
+    if (sheng_panel_rate_control(0, 0) >= 0) return sheng_panel_rate_control(1, int(hz)) == 0;
+#endif
+    return hz == kShengDefaultHz;
 }
 
 static uint32_t dpu9GetRefreshRate(void *ctx) {
     auto *st = static_cast<const Dpu9State *>(ctx);
     if (!st) return kShengDefaultHz;
+#ifndef SHENG_DPU9_HOST_TEST
+    const int confirmed = sheng_panel_rate_control(0, 0);
+    if (confirmed >= 0) return uint32_t(confirmed);
+#endif
     hwLock();
     const uint32_t hz = st->refreshHz;
     hwUnlock();
@@ -2740,6 +2775,38 @@ volatile uint32_t native_dpu9_live_diag[16];
 volatile uint32_t native_dpu9_lm1_diag[2];
 volatile int32_t native_dpu9_ubwc_mode = 0;
 
+// Stage a bounded request only. The next normal CTL_0 present captures
+// both halves and commits them together. A poll reports a latch, not a write.
+uint32_t sheng_dpu9_warmth(uint32_t strength) {
+    if (!gDpu9HwLock || strength > sheng_warmth::kMax) return sheng_warmth::kRefused;
+    hwLock();
+    auto &state = gDpu9.warmth;
+    if (strength && (!gDpu9.started || gDpu9.blanked)) {
+        hwUnlock();
+        return sheng_warmth::kRefused;
+    }
+    gDpu9.manualWarmth = strength;
+    if (strength != state.requested) {
+        state.requested = strength;
+        state.refused = false;
+    }
+    const uint32_t status = state.refused || !gDpu9.started || gDpu9.blanked
+        ? sheng_warmth::kRefused
+        : state.staged || state.reapply || state.applied != strength ? sheng_warmth::kPending : state.applied;
+    hwUnlock();
+    return status;
+}
+
+uint32_t sheng_dpu9_tone_status(void) {
+    if (!gDpu9HwLock) return sheng_warmth::kRefused;
+    hwLock();
+    const auto &s = gDpu9.warmth;
+    const uint32_t value = s.refused ? sheng_warmth::kRefused :
+        s.staged || s.reapply || s.applied != s.requested ? sheng_warmth::kPending : s.applied;
+    hwUnlock();
+    return value;
+}
+
 void syncUbwcDiag(void) {
     native_dpu9_stats[1] = int32_t(gDpu9.presents);
     native_dpu9_stats[2] = int32_t(gDpu9.fastFlips);
@@ -2776,6 +2843,23 @@ void syncUbwcDiag(void) {
     native_dpu9_live_diag[15] = gDpu9.bootVig0Op;
     native_dpu9_lm1_diag[0] = gDpu9.curLm1B3Op;
     native_dpu9_lm1_diag[1] = gDpu9.curLm1B4Op;
+}
+
+// Called with the DP lock held. Never call back into DP under hwLock.
+// usedPipeMask includes incoming and retiring CTL0 routes until latch.
+bool sheng_dpu9_dp_scaler(bool acquire) {
+    if (!gDpu9HwLock) return false;
+    hwLock();
+    if (acquire && (gDpScalerHeld || !gDpu9.started || gDpu9.stopPendingClear ||
+                    gDpu9.stopNeedsDetach || (gDpu9.usedPipeMask & kDpScalerPipes))) {
+        hwUnlock();
+        return false;
+    }
+    gDpScalerHeld = acquire;
+    // DP programs different SSPP defaults. Force fresh initialization on return.
+    gDpu9.initedPipeMask &= ~kDpScalerPipes;
+    hwUnlock();
+    return true;
 }
 
 // Called by ShengDp.cpp before external DP takes over DMA4/DMA5 on CTL_1.
@@ -3378,6 +3462,19 @@ bool sheng_dpu9_panel_try_enter(void) {
 
 void sheng_dpu9_panel_leave(void) {
     hwUnlock();
+}
+
+#if defined(SHENG_DPU_PHYSICAL_DISPLAY) && SHENG_DPU_PHYSICAL_DISPLAY
+bool sheng_legacy_set_cadence(unsigned hz);
+#endif
+bool sheng_dpu9_cadence_supported(void) { return kVideoPairGuard; }
+bool sheng_dpu9_set_cadence(unsigned hz) {
+#if defined(SHENG_DPU_PHYSICAL_DISPLAY) && SHENG_DPU_PHYSICAL_DISPLAY
+    return sheng_legacy_set_cadence(hz);
+#else
+    (void)hz;
+    return false;
+#endif
 }
 #endif
 

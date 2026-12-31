@@ -1,0 +1,651 @@
+--- a/include/nw_control.h
++++ b/include/nw_control.h
+@@ -33,6 +33,7 @@
+   NW_CONTROL_RX_EAPOL, NW_CONTROL_EAPOL_STATUS, NW_CONTROL_JOIN_REQUEST,
+   NW_CONTROL_DISCONNECT_REQUEST, NW_CONTROL_POWER_REQUEST, NW_CONTROL_SCAN_REQUEST,
+   NW_CONTROL_AUTH_TIMEOUT, NW_CONTROL_ASSOC_TIMEOUT, NW_CONTROL_WIRELESS_EVENT,
++  NW_CONTROL_SET_PMK,
+   NW_CONTROL_EVENT_MAX
+ };
+ enum nw_control_attribute {
+@@ -53,6 +54,7 @@
+   NW_CONTROL_ATTR_ETHERTYPE, NW_CONTROL_ATTR_ACKED, NW_CONTROL_ATTR_REQUEST_IE,
+   NW_CONTROL_ATTR_NO_ACK, NW_CONTROL_ATTR_WAIT, NW_CONTROL_ATTR_NO_CCK,
+   NW_CONTROL_ATTR_AUTH_DATA, NW_CONTROL_ATTR_WPA_VERSIONS,
++  NW_CONTROL_ATTR_EXTERNAL_EAP, NW_CONTROL_ATTR_EAP_SESSION,
+   NW_CONTROL_ATTR_COUNT
+ };
+ /* Cipher and AKM values are IEEE suite selectors, not wpa_supplicant enums.
+@@ -60,6 +62,9 @@
+  * Frequency lists contain little-endian u32 MHz values without a terminator.
+  * CHANNELS contains 16-byte records: u32 MHz, Linux channel flags, signed
+  * maximum dBm and nl80211 band; every field is little endian. */
++/* EXTERNAL_EAP is the requested macOS AKM, EAP_SESSION is a nonzero
++ * board selection token, separate from the socket session and generation. */
++#define NW_CONTROL_EXTERNAL_EAP 1
+ enum nw_control_key_flags {
+   NW_CONTROL_KEY_PAIRWISE = 1, NW_CONTROL_KEY_DEFAULT_TX = 2,
+   NW_CONTROL_KEY_DEFAULT_MGMT = 4, NW_CONTROL_KEY_DELETE = 8
+--- a/src/nw_cfg80211_control.h
++++ b/src/nw_cfg80211_control.h
+@@ -20,4 +20,9 @@
+ /* Consumes the start mark of the last scan started by cfg80211_scan(): whether a BSS was added or refreshed after that point. */
+ int nw_cfg80211_scan_cache_updated(struct net_device *dev, int success);
+ void nw_cfg80211_scan_cache_discard(void);
++struct sheng_eap_target;
++int nw_sheng_ordinary_live(uint64_t owner, uint64_t generation, int require_association);
++int nw_sheng_eap_bind(const struct sheng_eap_target *target);
++int nw_sheng_eap_live(const struct sheng_eap_target *target, int associated, int pmk);
++int nw_cfg80211_tx_external_eapol(uint64_t session, const uint8_t *frame, size_t length);
+ #endif
+--- a/src/nw_mainline.c
++++ b/src/nw_mainline.c
+@@ -3,7 +3,9 @@
+ #include "lx_pci.h"
+ #include <net/mac80211.h>
+ #include "cfg80211/core.h"
++#include "nw_control.h"
+ #include "nw_mainline.h"
++#include "ShengWifiEapProtocol.h"
+ #include "nw_cfg80211_control.h"
+ #include "nw_events.h"
+ #include "nw_p2p_awdl.h"
+@@ -45,6 +47,7 @@
+   return (u64)((s64)stamp + lead);
+ }
+ struct ui_request { unsigned operation, frequency; u8 ssid[32], ssid_length, bssid[6], has_bssid; char password[64]; u8 password_length, enabled;
++                   uint64_t eap_session; u32 eap_upper, eap_pmf;
+                    u32 scan_frequencies[NW_WIFI_SCAN_FREQUENCIES_MAX]; u8 scan_frequency_count; };
+ static struct ui_request ui;
+ static struct ui_request queued_scan;
+@@ -59,6 +62,7 @@
+ struct tx_slot {
+   unsigned length, epoch;
+   u32 csum_flags;
++  bool native_eap;
+   void *context;
+   nw_packet_reader reader;
+   void (*release)(void *);
+@@ -297,10 +301,19 @@
+   if (offset > packet->len || length > packet->len - offset) return -EINVAL;
+   return skb_copy_bits(packet, offset, destination, length);
+ }
++static void clear_connection(unsigned state);
++#include "ShengWifiEapStation.inc"
+ static int input(struct net_device *dev, struct sk_buff *packet) {
+   (void)dev;
+   if (!skb_mac_header_was_set(packet) || skb_headroom(packet) < ETH_HLEN ||
+       skb_mac_header(packet) != packet->data - ETH_HLEN) { rx_drops++; kfree_skb(packet); return -EINVAL; }
++  if (READ_ONCE(sheng_eap_guard)) {
++    lx_shared_spin_lock(&boundary_lock);
++    bool allowed = status.state == NW_STA_UP && sheng_eap_live_locked(&sheng_eap.target) &&
++                   sheng_eap.sent && sheng_eap_be16(skb_mac_header(packet) + 12) != ETH_P_PAE;
++    lx_shared_spin_unlock(&boundary_lock);
++    if (!allowed) { rx_drops++; kfree_skb(packet); return -ENOTCONN; }
++  }
+   skb_push(packet, ETH_HLEN);
+   const u32 csum_flags = packet->ip_summed == CHECKSUM_UNNECESSARY ? NW_CSUM_RX_VALID : 0u;
+   if (nw_events.rx_packet_ex) {
+@@ -333,6 +346,7 @@
+   nw_wifi_stats.stage = 4;
+ }
+ static void clear_connection(unsigned state) {
++  sheng_eap_retire_locked(state);
+   status.tx_rate_100kbps = 0;
+   status.phy_mode = NW_PHY_NONE; status.mcs = 0; status.nss = 0; status.bw_code = NW_BW_UNKNOWN;
+   status.state = state; memset(status.bssid, 0, sizeof(status.bssid));
+@@ -374,8 +388,13 @@
+   }
+   lx_shared_spin_lock(&boundary_lock);
+   if (radio.pending || ui.operation == NW_CONTROL_JOIN_REQUEST || ui.operation == NW_CONTROL_DISCONNECT_REQUEST) {
++    if (!radio.pending && ui.operation == NW_CONTROL_JOIN_REQUEST && operation == NW_CONTROL_JOIN_REQUEST) {
++      sheng_join_owner = view->header.session;
++      sheng_join_generation = view->header.generation;
++    }
+     lx_shared_spin_unlock(&boundary_lock); return;
+   }
++  if (!sheng_station_event_locked(operation, view)) { lx_shared_spin_unlock(&boundary_lock); return; }
+   switch (operation) {
+   case NW_CONTROL_AUTHENTICATE: {
+     status.state = NW_STA_AUTH;
+@@ -384,6 +403,8 @@
+     break;
+   }
+   case NW_CONTROL_ASSOC_RESULT: {
++    if (sheng_eap.target.session && (!sheng_eap_same(&sheng_eap.target, view) ||
++        !sheng_eap_live_locked(&sheng_eap.target) || status.state != NW_STA_AUTH)) break;
+     if (nw_control_get_u32(view, NW_CONTROL_ATTR_STATUS_CODE, &value) || value) {
+       join_waiting = false;
+       if (!ui.operation) { memzero_explicit(&ui, sizeof(ui)); ui.operation = NW_CONTROL_DISCONNECT_REQUEST; }
+@@ -398,9 +419,20 @@
+     for (unsigned i = 0; i < bss_count; i++) if (ether_addr_equal(bsses[i].bssid, status.bssid)) { status.signal_dbm = bsses[i].signal_dbm; break; }
+     if (!nw_control_get_u32(view, NW_CONTROL_ATTR_SIGNAL, &value) && (s32)value >= -127 && (s32)value < 0)
+       status.signal_dbm = (s32)value;
++    if (sheng_eap.target.session) {
++      join_deadline = lx_now_ms() + 120000;
++      status.result = NW_RES_OK;
++      sync_p2p_coex_locked();
++      lx_shared_spin_unlock(&boundary_lock);
++      if (nw_events.connect_done) nw_events.connect_done(NW_RES_OK);
++      return;
++    }
+     break;
+   }
+   case NW_CONTROL_SET_PORT:
++    if (result && sheng_eap.target.session &&
++        (status.state != NW_STA_KEYS || !sheng_eap.sent || !sheng_eap_live_locked(&sheng_eap.target) ||
++         !sheng_eap_token(&sheng_eap.target, view))) break;
+     if (result && status.state != NW_STA_UP) {
+       join_waiting = false;
+       status.state = NW_STA_UP; status.result = NW_RES_OK;
+@@ -466,6 +498,7 @@
+ int nw_mainline_init(void) {
+   spin_lock_init(&boundary_lock); memset(&status, 0, sizeof(status)); stopping = false; teardown_active = false;
+   memzero_explicit(&ui, sizeof(ui)); memzero_explicit(&queued_scan, sizeof(queued_scan));
++  memzero_explicit(&sheng_eap, sizeof sheng_eap);
+   bss_count = rx_drops = 0; scan_ack_pending = false;
+   memset(&radio, 0, sizeof(radio)); radio.enabled = true;
+   scan_waiting = false; active_scan_unscoped = false; scan_deadline = 0;
+@@ -541,6 +574,10 @@
+       (password && password_length < 8) || (!password && password_length)) return -EINVAL;
+   lx_shared_spin_lock(&boundary_lock);
+   if (stopping || !radio.enabled) { lx_shared_spin_unlock(&boundary_lock); return -ENETDOWN; }
++  if (sheng_eap_guard && (radio.pending || teardown_active || status.state >= NW_STA_AUTH ||
++      (ui.operation && ui.operation != NW_CONTROL_SCAN_REQUEST))) {
++    lx_shared_spin_unlock(&boundary_lock); return -EBUSY;
++  }
+   if (scan_waiting) { scan_waiting = false; scan_ack_pending = true; }
+   active_scan_unscoped = false; memzero_explicit(&queued_scan, sizeof(queued_scan));
+   memzero_explicit(&ui, sizeof(ui)); ui.operation = NW_CONTROL_JOIN_REQUEST;
+@@ -562,6 +599,7 @@
+     }
+   }
+   if (password) { ui.password_length = password_length; memcpy(ui.password, password, password_length); }
++  WRITE_ONCE(sheng_eap_guard, false);
+   clear_connection(NW_STA_AUTH); status.ssid_len = length; memcpy(status.ssid, ssid, length); epoch++;
+   join_waiting = true; join_deadline = lx_now_ms() + 30000;
+   sync_p2p_coex_locked(); request_p2p_preempt_locked(NW_ROC_END_PREEMPT_ROAM);
+@@ -688,9 +726,10 @@
+   lx_shared_spin_unlock(&boundary_lock);
+   if (changed && nw_events.link_update) nw_events.link_update(&snapshot);
+ }
+-static int queue_slot(const struct tx_slot *slot, int *wake_needed) {
+-  lx_shared_spin_lock(&boundary_lock);
+-  if (stopping || status.state != NW_STA_UP || !tx_ring) {
++#include "ShengWifiEapTx.inc"
++static int queue_slot(struct tx_slot *slot, int *wake_needed) {
++  lx_shared_spin_lock(&boundary_lock);
++  if (stopping || !tx_ring || !sheng_eap_tx_locked(slot)) {
+     tx_refused_down++;
+     lx_shared_spin_unlock(&boundary_lock);
+     if (wake_needed) *wake_needed = 0;
+@@ -723,7 +762,7 @@
+   memcpy(copy, bytes, length);
+   struct tx_slot slot = { .length = (unsigned)length, .copy = copy };
+   int r = queue_slot(&slot, NULL);
+-  if (r) lx_free(copy);
++  if (r) { memzero_explicit(copy, length); lx_free(copy); }
+   return r;
+ }
+ int nw_wifi_tx_packet_ex(void *context, size_t length, nw_packet_reader reader, void (*release)(void *),
+@@ -805,7 +844,7 @@
+     struct tx_slot item = { 0 };
+     bool have = false, allowed = false;
+     lx_shared_spin_lock(&boundary_lock);
+-    if (tx_count && tx_ring) {
++    if (tx_count && tx_ring && (stopping || !tx_ring[tx_head].native_eap)) {
+       item = tx_ring[tx_head];
+       tx_head = (tx_head + 1u) & NW_TX_RING_MASK;
+       tx_count--;
+@@ -825,7 +864,10 @@
+         skb_reserve(packet, reserve); void *destination = skb_put(packet, item.length);
+         int error = item.reader ? item.reader(item.context, 0, destination, item.length) : 0;
+         if (!item.reader) memcpy(destination, item.copy, item.length);
+-        if (error) { kfree_skb(packet); packet = NULL; }
++        if (error || (READ_ONCE(sheng_eap_guard) &&
++                      sheng_eap_be16(packet->data + 12) == ETH_P_PAE)) {
++          kfree_skb(packet); packet = NULL;
++        }
+       }
+       if (packet) {
+         packet->dev = dev; packet->protocol = get_unaligned((__be16 *)(packet->data + 12));
+@@ -835,7 +877,7 @@
+       }
+     }
+     if (item.release) item.release(item.context);
+-    if (item.copy) lx_free(item.copy);
++    if (item.copy) { if (item.native_eap) memzero_explicit(item.copy, item.length); lx_free(item.copy); }
+     if (lx_now_ns() - started >= 4000000ULL) break;
+   }
+   if (sent_this_batch) {
+@@ -916,7 +958,7 @@
+       if (!result) {
+         nw_cfg80211_event_begin(&b, bytes, sizeof(bytes), pending.operation, 0);
+         result = nw_control_put(&b, NW_CONTROL_ATTR_SSID, pending.ssid, pending.ssid_length) ||
+-          nw_control_put(&b, NW_CONTROL_ATTR_PASSWORD, pending.password, pending.password_length) ||
++          sheng_eap_encode_join(&b, &pending) ||
+           (pending.frequency && nw_control_put_u32(&b, NW_CONTROL_ATTR_FREQUENCY, pending.frequency)) ||
+           (pending.has_bssid && nw_control_put(&b, NW_CONTROL_ATTR_BSSID, pending.bssid, ETH_ALEN));
+       }
+@@ -950,6 +992,8 @@
+     memzero_explicit(bytes, sizeof(bytes));
+   }
+   memzero_explicit(&pending, sizeof(pending));
++  sheng_eap_publish_pmk();
++  sheng_eap_transmit();
+   u64 now_ch = lx_now_ms();
+   if (now_ch >= next_chan_refresh) {
+     next_chan_refresh = now_ch + 2000;
+@@ -969,7 +1013,10 @@
+    * through firmware/control waits; it never acquires the wiphy mutex.
+    * Only queue transmit_work for STA Ethernet TX — AWDL bridge events are
+    * drained by nw_mainline_run() and must not spin transmit_work inside lx_pump(). */
+-  if (nw_mainline_tx_pending() && !stopping) queue_work(system_bh_wq, &transmit_work);
++  lx_shared_spin_lock(&boundary_lock);
++  bool send = tx_count && tx_ring && !stopping && !tx_ring[tx_head].native_eap;
++  lx_shared_spin_unlock(&boundary_lock);
++  if (send) queue_work(system_bh_wq, &transmit_work);
+ }
+ void nw_mainline_shutdown(void) {
+   lx_shared_spin_lock(&boundary_lock); stopping = true; teardown_active = false; join_waiting = false; active_scan_unscoped = false;
+--- a/src/nw_cfg80211_control.c
++++ b/src/nw_cfg80211_control.c
+@@ -6,7 +6,10 @@
+ #include "cfg80211/rdev-ops.h"
+ #include "cfg80211/nl80211.h"
+ #include "cfg80211/trace.h"
++#include "nw_control.h"
+ #include "nw_control_endpoint.h"
++#include "nw_events.h"
++#include "ShengWifiEapProtocol.h"
+ #include "nw_cfg80211_control.h"
+ 
+ static struct net_device *primary;
+@@ -20,6 +23,7 @@
+ static unsigned long scan_cache_mark;
+ static bool scan_cache_mark_valid;
+ #include "WifiJoinScanCfg.inc"
++#include "ShengWifiEapCfg.inc"
+ 
+ void nw_cfg80211_scan_cache_discard(void) {
+   scan_cache_mark_valid = false;
+@@ -51,6 +55,7 @@
+   struct nw_control_view view;
+   if (nw_control_decode(builder->bytes, builder->length, &view)) return -EINVAL;
+   if (view.header.session != owner || view.header.generation != generation) return NW_CONTROL_STALE;
++  if (!sheng_eap_control_event(&view)) return NW_CONTROL_STALE;
+   sheng_open_event(&view);
+   if (observer.event) observer.event(view.header.operation, view.header.status, &view);
+   return owner ? nw_wifi_control_publish(owner, builder->bytes, builder->length) : NW_CONTROL_NOT_READY;
+@@ -191,7 +196,8 @@
+   if (!channel || (channel->flags & IEEE80211_CHAN_DISABLED)) return NULL;
+   struct cfg80211_bss *bss = cfg80211_get_bss(&rdev->wiphy, channel, bssid, ssid, ssid_length,
+                                               IEEE80211_BSS_TYPE_ESS, IEEE80211_PRIVACY_ANY);
+-  if (bss && sheng_open_active() && !sheng_open_peer(bss, ssid, ssid_length)) {
++  if (bss && (!sheng_eap_bss(bss, ssid, ssid_length) ||
++              (sheng_open_active() && !sheng_open_peer(bss, ssid, ssid_length)))) {
+     cfg80211_put_bss(&rdev->wiphy, bss);
+     return NULL;
+   }
+@@ -205,6 +211,7 @@
+   if (nw_control_get_u32(request, NW_CONTROL_ATTR_AUTH_TYPE, &auth) ||
+       (auth != NL80211_AUTHTYPE_OPEN_SYSTEM && auth != NL80211_AUTHTYPE_SAE)) return -EINVAL;
+   nw_control_get_u32(request, NW_CONTROL_ATTR_LOCAL_ONLY, &local);
++  if (sheng_eap_cfg.target.session && (auth != NL80211_AUTHTYPE_OPEN_SYSTEM || local)) return -EINVAL;
+   if (auth == NL80211_AUTHTYPE_OPEN_SYSTEM && (auth_data || auth_data_len)) return -EINVAL;
+   if (auth == NL80211_AUTHTYPE_SAE && !local && (!auth_data || auth_data_len < 4 || auth_data_len > 4096)) return -EINVAL;
+   if (local) return 0; /* cfg80211 no longer tracks local authentication state. */
+@@ -234,7 +241,8 @@
+   }
+   if ((pairwise && !cipher_supported(&rdev->wiphy, pairwise)) ||
+       (group && !cipher_supported(&rdev->wiphy, group)) ||
+-      (akm && akm != WLAN_AKM_SUITE_PSK && akm != WLAN_AKM_SUITE_PSK_SHA256 && akm != WLAN_AKM_SUITE_SAE))
++      (sheng_eap_cfg.target.session ? !sheng_eap_associate(request, pairwise, group, akm, wpa_versions, mfp) :
++       (akm && akm != WLAN_AKM_SUITE_PSK && akm != WLAN_AKM_SUITE_PSK_SHA256 && akm != WLAN_AKM_SUITE_SAE)))
+     return -EOPNOTSUPP;
+   if (sheng_open_active() != !pairwise) return -EINVAL;
+   if (!pairwise) {
+@@ -256,7 +264,9 @@
+   assoc_request.crypto.control_port_no_encrypt = true;
+   assoc_request.crypto.control_port_over_nl80211 = true;
+   assoc_request.crypto.control_port_no_preauth = true;
++  sheng_eap_cfg.associating = sheng_eap_cfg.target.session != 0;
+   int result = cfg80211_mlme_assoc(rdev, primary, &assoc_request, NULL);
++  if (result) sheng_eap_cfg.associating = false;
+   if (!result) {
+     /* Upstream uses a nonzero owner marker to route control-port frames.
+      * The actual 64-bit owner is checked by the native broker above. */
+@@ -271,6 +281,7 @@
+   if (nw_control_get_u32(request, NW_CONTROL_ATTR_KEY_INDEX, &index) ||
+       nw_control_get_u32(request, NW_CONTROL_ATTR_KEY_FLAGS, &flags) ||
+       nw_control_get_u32(request, NW_CONTROL_ATTR_CIPHER, &cipher) || index > 7 || flags & ~15U) return -EINVAL;
++  if (sheng_eap_cfg.target.session && !sheng_eap_key_request(request, flags, index, cipher)) return -EINVAL;
+   bool pairwise = flags & NW_CONTROL_KEY_PAIRWISE;
+   if ((pairwise && (flags & NW_CONTROL_KEY_DEFAULT_MGMT)) ||
+       ((flags & NW_CONTROL_KEY_DEFAULT_MGMT) && index < 4)) return -EINVAL;
+@@ -342,7 +353,11 @@
+     return common_error(result);
+   }
+   case NW_CONTROL_ASSOCIATE: return common_error(associate(rdev, request));
+-  case NW_CONTROL_SET_KEY: return common_error(set_key(rdev, request));
++  case NW_CONTROL_SET_KEY: {
++    int result = set_key(rdev, request);
++    if (!result && sheng_eap_cfg.target.session) sheng_eap_record_key(request);
++    return common_error(result);
++  }
+   case NW_CONTROL_DEAUTHENTICATE: {
+     const u8 *address = span(request, NW_CONTROL_ATTR_BSSID, ETH_ALEN);
+     if (!address || nw_control_get_u32(request, NW_CONTROL_ATTR_REASON, &value) || !value || value > 65535) return NW_CONTROL_INVALID;
+@@ -351,10 +366,12 @@
+   case NW_CONTROL_SET_PORT: {
+     if (nw_control_get_u32(request, NW_CONTROL_ATTR_AUTHORIZED, &value) || value > 1) return NW_CONTROL_INVALID;
+     if (!primary->ieee80211_ptr->connected) return value ? NW_CONTROL_NOT_READY : NW_CONTROL_OK;
++    if (value && !sheng_eap_authorize(request)) return NW_CONTROL_NOT_READY;
+     if (!rdev->ops->change_station) return NW_CONTROL_UNSUPPORTED;
+     struct station_parameters parameters = { .listen_interval = -1, .support_p2p_ps = -1,
+       .sta_flags_mask = BIT(NL80211_STA_FLAG_AUTHORIZED), .sta_flags_set = value ? BIT(NL80211_STA_FLAG_AUTHORIZED) : 0 };
+     int result = rdev_change_station(rdev, primary, primary->ieee80211_ptr->u.client.connected_addr, &parameters);
++    if (!result && sheng_eap_cfg.target.session) sheng_eap_cfg.authorized = value != 0;
+     if (!result && observer.event) observer.event(NW_CONTROL_SET_PORT, value, request);
+     return common_error(result);
+   }
+@@ -365,6 +382,9 @@
+         nw_control_get_u32(request, NW_CONTROL_ATTR_ETHERTYPE, &protocol) || protocol != ETH_P_PAE ||
+         nw_control_get_u32(request, NW_CONTROL_ATTR_NO_ENCRYPT, &no_encrypt) || no_encrypt > 1) return NW_CONTROL_INVALID;
+     if (!primary->ieee80211_ptr->connected) return NW_CONTROL_NOT_READY;
++    if (sheng_eap_cfg.target.session && (!sheng_eap_current(1, 1) ||
++        !ether_addr_equal(destination, sheng_eap_cfg.target.peer) ||
++        !sheng_eap_key(payload, length))) return NW_CONTROL_INVALID;
+     if (!rdev->ops->tx_control_port) return NW_CONTROL_UNSUPPORTED;
+     u64 cookie = 0;
+     int result = rdev_tx_control_port(rdev, primary, payload, length, destination, cpu_to_be16(protocol), no_encrypt, -1, &cookie);
+@@ -438,6 +458,13 @@
+ static void closed(void *unused, uint64_t session) {
+   (void)unused;
+   if (owner != session) return;
++  if (sheng_eap_cfg.target.session && observer.event) {
++    struct nw_control_view lost = {0};
++    lost.header.session = owner;
++    lost.header.generation = generation;
++    observer.event(NW_CONTROL_DISCONNECTED, NW_CONTROL_NOT_READY, &lost);
++  }
++  memset(&sheng_eap_cfg, 0, sizeof sheng_eap_cfg);
+   memset(&sheng_open, 0, sizeof(sheng_open));
+   owner = 0; generation++; snapshot_free(); nw_cfg80211_scan_cache_discard();
+   if (primary) {
+@@ -594,7 +621,9 @@
+   u8 *bytes = kmalloc(allocation, GFP_ATOMIC); struct nw_control_builder b;
+   if (!bytes) return false;
+   u8 *payload = bytes + capacity;
+-  if (skb_copy_bits(skb, 0, payload, skb->len)) { kfree(bytes); return false; }
++  if (skb_copy_bits(skb, 0, payload, skb->len)) { memzero_explicit(bytes, allocation); kfree(bytes); return false; }
++  int direct = sheng_eap_receive(ethernet, payload, skb->len, unencrypted);
++  if (direct) { memzero_explicit(bytes, allocation); kfree(bytes); return direct > 0; }
+   int result = nw_cfg80211_event_begin(&b, bytes, capacity, NW_CONTROL_RX_EAPOL, 0) ||
+     nw_control_put(&b, NW_CONTROL_ATTR_BSSID, ethernet->h_source, ETH_ALEN) ||
+     nw_control_put_u32(&b, NW_CONTROL_ATTR_NO_ENCRYPT, unencrypted) ||
+@@ -606,6 +635,8 @@
+ void cfg80211_control_port_tx_status(struct wireless_dev *wdev, u64 cookie, const u8 *frame, size_t length, bool ack, gfp_t gfp) {
+   (void)gfp;
+   if (!primary || wdev != primary->ieee80211_ptr || length < ETH_HLEN || length > 4110) return;
++  if (sheng_eap_cfg.target.session && (!sheng_eap_current(1, 1) || !ether_addr_equal(frame, sheng_eap_cfg.target.peer) ||
++      !sheng_eap_key(frame + ETH_HLEN, length - ETH_HLEN))) return;
+   size_t capacity = length + 128;
+   u8 *bytes = kmalloc(capacity, gfp); struct nw_control_builder b;
+   if (!bytes) return;
+--- a/userspace/nw_supplicant_frontend.h
++++ b/userspace/nw_supplicant_frontend.h
+@@ -2,6 +2,11 @@
+ #ifndef NW_SUPPLICANT_FRONTEND_H
+ #define NW_SUPPLICANT_FRONTEND_H
+ #include "nw_control.h"
++#include "ShengWifiEapProtocol.h"
++int nw_sheng_eap_associated(void *context, const struct sheng_eap_target *target);
++int nw_sheng_eap_install(void *context, const struct sheng_eap_target *target, const uint8_t *pmk, size_t n);
++int nw_sheng_eap_port_ready(void *context, const struct sheng_eap_target *target);
++void nw_sheng_eap_forget(void *context, const struct sheng_eap_target *target);
+ int nw_supplicant_request(void *context, const struct nw_control_view *event);
+ void nw_supplicant_auth_failed(void *context, const char *reason);
+ int nw_supplicant_sae_confirm_pending(void *context, const uint8_t *bssid);
+--- a/userspace/nw_supplicant_frontend.c
++++ b/userspace/nw_supplicant_frontend.c
+@@ -39,6 +39,7 @@
+   if (os_strlcpy(buffer, text, sizeof(buffer)) >= sizeof(buffer)) return -1;
+   return command(supplicant, buffer, 0);
+ }
++#include "ShengWifiEapFrontend.h"
+ static int join(struct wpa_supplicant *supplicant, const struct nw_control_view *event)
+ {
+   size_t ssid_length, password_length;
+@@ -46,7 +47,9 @@
+   const u8 *password = nw_control_get(event, NW_CONTROL_ATTR_PASSWORD, &password_length);
+   size_t bssid_length;
+   const u8 *bssid = nw_control_get(event, NW_CONTROL_ATTR_BSSID, &bssid_length);
+-  if (!password || !ssid || !ssid_length || ssid_length > 32 || password_length > 64 ||
++  struct sheng_eap_target target = {0};
++  int external = sheng_eap_selection(event, &target);
++  if (external < 0 || (!external && !password) || !ssid || !ssid_length || ssid_length > 32 || password_length > 64 ||
+       (password_length && password_length < 8) ||
+       (bssid && (bssid_length != ETH_ALEN || is_zero_ether_addr(bssid) || is_multicast_ether_addr(bssid)))) return -1;
+   int hex_pmk = 0;
+@@ -72,7 +75,9 @@
+     if (command(supplicant, text, 0)) goto fail;
+   }
+   const char *key_mgmt = "NONE";
+-  if (password_length == 64 && !hex_pmk) {
++  if (external) {
++    key_mgmt = target.upper == 4 ? "WPA-EAP" : "WPA-EAP-SHA256";
++  } else if (password_length == 64 && !hex_pmk) {
+ #ifdef CONFIG_SAE
+     key_mgmt = "SAE";
+ #else
+@@ -91,7 +96,9 @@
+   }
+   os_snprintf(text, sizeof(text), "SET_NETWORK %d key_mgmt %s", id, key_mgmt);
+   if (command(supplicant, text, 0)) goto fail;
+-  if (password_length) {
++  if (external) {
++    if (sheng_eap_profile_commands(supplicant, id, target.pmf)) goto fail;
++  } else if (password_length) {
+     char encoded[4 * 64 + 1];
+     int result = 0;
+     if (password_length == 64 && hex_pmk) {
+@@ -126,7 +133,7 @@
+   if (command(supplicant, text, 0)) goto fail;
+   /* The 2.12 SME carries wpa_proto over from the last protected network.
+    * Reset it only for an explicit NONE profile, before fast association. */
+-  if (!password_length) supplicant->wpa_proto = 0;
++  if (!external && !password_length) supplicant->wpa_proto = 0;
+   os_snprintf(text, sizeof(text), "SELECT_NETWORK %d", id);
+   if (!command(supplicant, text, 0)) return 0;
+ fail:
+--- a/userspace/driver_sheng.c
++++ b/userspace/driver_sheng.c
+@@ -18,6 +18,12 @@
+   unsigned references;
+   unsigned join_frequency;
+   int closing, failed, drain_scheduled, scan_active, scan_aborting;
++  struct {
++    struct sheng_eap_target target;
++    int associated, installed;
++    u8 first[512];
++    size_t length;
++  } eap;
+ };
+ static void sheng_drain(void *context, void *unused);
+ static void sheng_read(int fd, void *context, void *unused);
+@@ -214,6 +220,10 @@
+   if (!parameters->bssid || parameters->ssid_len > SSID_MAX_LEN ||
+       parameters->wep_key_len[0] || parameters->wep_key_len[1] ||
+       parameters->wep_key_len[2] || parameters->wep_key_len[3]) return -1;
++  if (driver->eap.target.session &&
++      (parameters->auth_alg != WPA_AUTH_ALG_OPEN || parameters->local_state_change ||
++       !sheng_eap_peer(&driver->eap.target, parameters->bssid, parameters->ssid,
++                       parameters->ssid_len, parameters->freq))) return -1;
+   if (parameters->auth_alg == WPA_AUTH_ALG_OPEN) {
+     if (parameters->auth_data_len) return -1;
+     auth_type = 0; /* NL80211_AUTHTYPE_OPEN_SYSTEM */
+@@ -256,6 +266,13 @@
+     wpa_versions |= 1; /* NL80211_WPA_VERSION_1 */
+   if (parameters->wpa_proto & WPA_PROTO_RSN)
+     wpa_versions |= wpa_key_mgmt_sae(parameters->key_mgmt_suite) ? 4 : 2; /* NL80211_WPA_VERSION_3 : _2 */
++  if (driver->eap.target.session &&
++      (parameters->prev_bssid || parameters->wpa_proto != WPA_PROTO_RSN ||
++       !sheng_eap_peer(&driver->eap.target, parameters->bssid, parameters->ssid,
++                       parameters->ssid_len, parameters->freq.freq) ||
++       !sheng_eap_association(&driver->eap.target, pairwise, group, akm, wpa_versions,
++           parameters->mgmt_frame_protection == MGMT_FRAME_PROTECTION_REQUIRED,
++           parameters->wpa_ie, parameters->wpa_ie_len))) return -1;
+   if (sheng_begin(driver, &b, bytes, sizeof(bytes), NW_CONTROL_ASSOCIATE)) return -1;
+   if (nw_control_put(&b, NW_CONTROL_ATTR_BSSID, parameters->bssid, ETH_ALEN) ||
+       nw_control_put(&b, NW_CONTROL_ATTR_SSID, parameters->ssid, parameters->ssid_len) ||
+@@ -302,6 +319,11 @@
+   if ((parameters->key_flag & KEY_FLAG_PAIRWISE) ||
+       (parameters->addr && !is_broadcast_ether_addr(parameters->addr))) flags |= NW_CONTROL_KEY_PAIRWISE;
+   if (parameters->set_tx) flags |= parameters->key_idx >= 4 ? NW_CONTROL_KEY_DEFAULT_MGMT : NW_CONTROL_KEY_DEFAULT_TX;
++  if (driver->eap.target.session && !(flags & NW_CONTROL_KEY_DELETE) &&
++      (!driver->eap.installed || parameters->key_len != 16 ||
++       (cipher != RSN_CIPHER_SUITE_CCMP && !(driver->eap.target.pmf && cipher == RSN_CIPHER_SUITE_AES_128_CMAC)) ||
++       ((flags & NW_CONTROL_KEY_PAIRWISE) && (!parameters->addr ||
++        os_memcmp(parameters->addr, driver->eap.target.peer, ETH_ALEN))))) return -1;
+   if (sheng_begin(driver, &b, bytes, sizeof(bytes), NW_CONTROL_SET_KEY)) return -1;
+   if (nw_control_put_u32(&b, NW_CONTROL_ATTR_CIPHER, cipher) ||
+       nw_control_put_u32(&b, NW_CONTROL_ATTR_KEY_FLAGS, flags) ||
+@@ -313,6 +335,18 @@
+ }
+ static int sheng_port(void *priv, int authorized)
+ {
++  struct sheng_driver *driver = priv;
++  const struct sheng_eap_target *t = &driver->eap.target;
++  if (authorized && t->session) {
++    u8 bytes[96]; struct nw_control_builder b; struct nw_control_view reply;
++    if (!driver->eap.installed || !driver->eap.associated ||
++        !nw_sheng_eap_port_ready(driver->context, t) ||
++        sheng_begin(driver, &b, bytes, sizeof bytes, NW_CONTROL_SET_PORT)) return -1;
++    if (nw_control_put_u32(&b, NW_CONTROL_ATTR_AUTHORIZED, 1) ||
++        nw_control_put_u64(&b, NW_CONTROL_ATTR_EAP_SESSION, t->session) ||
++        nw_control_put(&b, NW_CONTROL_ATTR_BSSID, t->peer, ETH_ALEN)) return sheng_invalid(&b);
++    return sheng_rpc(driver, &b, &reply);
++  }
+   return sheng_u32(priv, NW_CONTROL_SET_PORT, NW_CONTROL_ATTR_AUTHORIZED, !!authorized);
+ }
+ static int sheng_operstate(void *priv, int state)
+@@ -324,6 +358,9 @@
+ {
+   struct sheng_driver *driver = priv;
+   u8 bytes[8192]; struct nw_control_builder b; struct nw_control_view reply;
++  if (driver->eap.target.session && (!driver->eap.installed || !destination ||
++      os_memcmp(destination, driver->eap.target.peer, ETH_ALEN) ||
++      !sheng_eap_key(payload, length))) return -1;
+   if (!destination || protocol != ETH_P_EAPOL || link_id >= 0 ||
+       sheng_begin(driver, &b, bytes, sizeof(bytes), NW_CONTROL_TX_EAPOL)) return -1;
+   if (nw_control_put(&b, NW_CONTROL_ATTR_BSSID, destination, ETH_ALEN) ||
+@@ -380,14 +417,18 @@
+   int result = sheng_mgmt(priv, frame, length + 24, 0, frequency, wait, no_cck, link_id);
+   bin_clear_free(frame, length + 24); return result;
+ }
++#include "ShengWifiEapClient.h"
+ static void sheng_event(struct sheng_driver *driver, const struct nw_control_view *view)
+ {
++  if (view->header.session != nw_control_client_session(driver->client)) return;
+   unsigned operation = view->header.operation;
+   int frontend = operation == NW_CONTROL_JOIN_REQUEST || operation == NW_CONTROL_DISCONNECT_REQUEST ||
+                  operation == NW_CONTROL_POWER_REQUEST || operation == NW_CONTROL_SCAN_REQUEST;
+   if (frontend) {
+     if (view->header.generation < driver->generation) return;
+     int generation_advanced = view->header.generation > driver->generation;
++    if (!generation_advanced && operation == NW_CONTROL_JOIN_REQUEST && driver->eap.target.session) return;
++    if (generation_advanced || operation != NW_CONTROL_SCAN_REQUEST) sheng_eap_reset(driver);
+     driver->generation = view->header.generation;
+     nw_control_client_generation(driver->client, driver->generation);
+     /* A kernel generation advance tears down primary netdev and drops the
+@@ -396,10 +437,12 @@
+     if (generation_advanced) sheng_abort_scan(driver);
+     if (operation != NW_CONTROL_SCAN_REQUEST) driver->join_frequency = 0;
+     if (operation == NW_CONTROL_JOIN_REQUEST) {
++      if (sheng_eap_select(driver, view)) return;
+       u32 frequency = sheng_value(view, NW_CONTROL_ATTR_FREQUENCY, 0);
+       if (frequency >= 2412 && frequency <= 7125) driver->join_frequency = frequency;
+     }
+-    nw_supplicant_request(driver->context, view);
++    if (nw_supplicant_request(driver->context, view) && operation == NW_CONTROL_JOIN_REQUEST)
++      sheng_eap_reset(driver);
+     return;
+   }
+   if (view->header.generation != driver->generation) return;
+@@ -420,6 +463,8 @@
+     wpa_supplicant_event(driver->context, EVENT_SCAN_RESULTS, &event); break;
+   case NW_CONTROL_AUTH_FRAME: {
+     if (!frame || length < 30) break;
++    if (driver->eap.target.session && (os_memcmp(frame + 10, driver->eap.target.peer, ETH_ALEN) ||
++        os_memcmp(frame + 16, driver->eap.target.peer, ETH_ALEN) || WPA_GET_LE16(frame + 24))) break;
+     os_memcpy(event.auth.peer, frame + 10, ETH_ALEN);
+     os_memcpy(event.auth.bssid, frame + 16, ETH_ALEN);
+     event.auth.auth_type = WPA_GET_LE16(frame + 24);
+@@ -444,8 +489,10 @@
+   case NW_CONTROL_ASSOC_RESULT: {
+     u32 status = sheng_value(view, NW_CONTROL_ATTR_STATUS_CODE, 1);
+     const u8 *ies = nw_control_get(view, NW_CONTROL_ATTR_IE, &length);
+-    if (!bssid) break;
++    if (!bssid || (driver->eap.target.session &&
++        os_memcmp(bssid, driver->eap.target.peer, ETH_ALEN))) break;
+     if (status) {
++      sheng_eap_reset(driver);
+       event.assoc_reject.bssid = bssid; event.assoc_reject.status_code = status;
+       event.assoc_reject.resp_ies = ies; event.assoc_reject.resp_ies_len = length;
+       wpa_supplicant_event(driver->context, EVENT_ASSOC_REJECT, &event);
+@@ -455,11 +502,25 @@
+       event.assoc_info.resp_ies = ies; event.assoc_info.resp_ies_len = length;
+       event.assoc_info.req_ies = nw_control_get(view, NW_CONTROL_ATTR_REQUEST_IE, &event.assoc_info.req_ies_len);
+       event.assoc_info.freq = sheng_value(view, NW_CONTROL_ATTR_FREQUENCY, 0);
++      if (driver->eap.target.session &&
++          (event.assoc_info.freq != driver->eap.target.frequency ||
++           !sheng_eap_match_ies(&driver->eap.target, event.assoc_info.req_ies, event.assoc_info.req_ies_len, 1))) {
++        sheng_eap_failure(driver);
++        break;
++      }
+       wpa_supplicant_event(driver->context, EVENT_ASSOC, &event);
++      if (driver->eap.target.session) {
++        if (nw_sheng_eap_associated(driver->context, &driver->eap.target)) sheng_eap_failure(driver);
++        else driver->eap.associated = 1;
++      }
+     }
+     break;
+   }
++  case NW_CONTROL_SET_PMK:
++    sheng_eap_pmk(driver, view);
++    break;
+   case NW_CONTROL_DISCONNECTED:
++    sheng_eap_reset(driver);
+     os_memset(driver->bssid, 0, ETH_ALEN);
+     event.deauth_info.addr = bssid;
+     event.deauth_info.reason_code = sheng_value(view, NW_CONTROL_ATTR_REASON, WLAN_REASON_UNSPECIFIED);
+@@ -472,6 +533,7 @@
+     if (!event.eapol_rx.data || event.eapol_rx.data_len < 4) break;
+     event.eapol_rx.encrypted = sheng_value(view, NW_CONTROL_ATTR_NO_ENCRYPT, 1) ? FRAME_NOT_ENCRYPTED : FRAME_ENCRYPTED;
+     event.eapol_rx.link_id = -1;
++    if (driver->eap.target.session && !sheng_eap_deliver(driver, view, &event)) break;
+     wpa_supplicant_event(driver->context, EVENT_EAPOL_RX, &event); break;
+   case NW_CONTROL_EAPOL_STATUS:
+     if (!frame || length < ETH_HLEN) break;
+@@ -542,7 +604,8 @@
+   driver->capability.flags = WPA_DRIVER_FLAGS_SME | WPA_DRIVER_FLAGS_SAE | WPA_DRIVER_FLAGS_CONTROL_PORT;
+   driver->capability.flags2 = WPA_DRIVER_FLAGS2_CONTROL_PORT_RX | WPA_DRIVER_FLAGS2_CONTROL_PORT_TX_STATUS;
+   driver->capability.key_mgmt = WPA_DRIVER_CAPA_KEY_MGMT_WPA_PSK | WPA_DRIVER_CAPA_KEY_MGMT_WPA2_PSK |
+-                                WPA_DRIVER_CAPA_KEY_MGMT_PSK_SHA256 | WPA_DRIVER_CAPA_KEY_MGMT_SAE;
++                                WPA_DRIVER_CAPA_KEY_MGMT_PSK_SHA256 | WPA_DRIVER_CAPA_KEY_MGMT_SAE |
++                                WPA_DRIVER_CAPA_KEY_MGMT_WPA2 | WPA_DRIVER_CAPA_KEY_MGMT_802_1X_SHA256;
+   driver->capability.auth = WPA_DRIVER_AUTH_OPEN;
+   size_t cipher_length;
+   const u8 *ciphers = nw_control_get(&reply, NW_CONTROL_ATTR_CIPHERS, &cipher_length);
+--- a/tools/prepare-supplicant.py
++++ b/tools/prepare-supplicant.py
+@@ -64,7 +64,7 @@
+ for name, data in staged.items():
+     write_changed(out / name, data)
+ for relative, source in {
+-    "src/drivers/driver_sheng.c": "userspace/driver_sheng.c",
++    "src/drivers/driver_sheng.c": "userspace/eap/driver_sheng.c",
+     "src/drivers/nw_control_client.c": "userspace/nw_control_client.c",
+     "src/drivers/nw_control_wire.c": "src/nw_control_wire.c",
+     "src/drivers/nw_crypto_ec.c": "userspace/nw_crypto_ec.c",

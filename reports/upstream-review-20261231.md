@@ -1,5 +1,7 @@
 # sheng 上游审查记录 · 2026-12-31
 
+本文保留最初审查时的决定。后续维护已重新评估触控笔、旋转、色温、外屏缩放、无线与编码。各项当前接入范围和实机限制见[本轮验证记录](sheng-8gb-maintenance-validation.md)。
+
 审查范围是 [UniXNU-sheng 的开放 PR](https://github.com/UniXNU/UniXNU-sheng/pulls) 和 [开放问题](https://github.com/UniXNU/UniXNU-sheng/issues)。基线为上游 `d08f67e1` 与整合分支 `6e91b2f0`。共 76 个 PR、44 个 issue。
 
 ## 本轮决定

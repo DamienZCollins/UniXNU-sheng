@@ -1,11 +1,21 @@
 # Sheng Power
 
 This foreground macOS panel is for sheng with the 27.3 kernel and the mode 4 CPU governor.
+Open **电源与温度** in [Sheng Desk](../sheng-desk/README.md) to start the bundled
+panel, or run the standalone app. The panel runs in its own process and has no
+keyboard observer. The Desk menu shares the read-only sampler and display
+formatters in `readings.h`. Each process checks USB sample progress independently.
+
 Build it on a Mac with Xcode by running `bash tools/sheng-power/build.sh`.
 The build signs the universal app ad hoc, checks both architectures and runs a synthetic
 `--self-test` with no hardware access or authorization prompt. It is not notarized.
 
-The panel samples three local sheng sysctls every four seconds while visible.
+The panel samples four local sheng sysctls every four seconds while visible.
+Power 1.2 also reads the hottest CPU cluster, GPU and memory sensor from
+`kern.unixnu_soc_thermal`. It never initiates a sensor read. Incomplete
+groups and samples older than one second display a dash. Returning to
+standard mode requires fresh readings from all three. A higher thermal
+pressure from either source wins while the governor catches up.
 It displays cached pack and connector temperatures, the busiest CPU domain at the latest
 governor sample, external power, system thermal pressure and the current mode.
 These readings are neither simultaneous nor direct measurements of the case temperature,
@@ -19,6 +29,11 @@ temperature and USB online bits must be valid, and the charger and battery must 
 on the power source. A failed property request or an unrelated reply cannot renew a
 temperature reading. Earlier kernels without this age field, including `2a3fb9c`, keep
 the panel read-only. The panel hides the pack temperature on those kernels.
+
+Switching also requires a reported capacity between 0 and 100 percent and
+a valid capacity property or all four fuel gauge readings. When capacity is
+unavailable (`pct=-1`), the panel keeps showing independent temperature and
+power-source readings. It waits for a new sample before enabling either button.
 
 The USB probe must advance between valid readings within seven seconds. Opening or
 restoring the window, waking from sleep, a gap in readings or a counter reset restarts

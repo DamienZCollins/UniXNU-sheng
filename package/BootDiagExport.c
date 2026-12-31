@@ -63,6 +63,42 @@ static const char d_wifi_log[] BDE_DC = "The WiFi module's last 512 lines";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_wifi_log, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_wifi_log, "A",
             d_wifi_log);
 
+// Read only fixed integer records. Do not mix this with the module's raw text ring.
+#include "WifiJoinHistory.h"
+extern struct sheng_join_history native_wifi_joins __attribute__((weak_import));
+static int unixnu_wifi_joins SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  if (!&native_wifi_joins) return ENOENT;
+  enum { kJoinText = 80 * (ShengWifiHistorySize + 1) };
+  struct sheng_join_snapshot *snapshot = IOMallocData(sizeof *snapshot);
+  if (!snapshot) return ENOMEM;
+  if (!sheng_join_read(&native_wifi_joins, snapshot)) {
+    IOFreeData(snapshot, sizeof *snapshot);
+    return EBUSY;
+  }
+  char *text = IOMallocData(kJoinText);
+  if (!text) { IOFreeData(snapshot, sizeof *snapshot); return ENOMEM; }
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wformat-nonliteral"
+  static const char f_summary[] BDE_DC = "join-v1 records=%u dropped=%u\n";
+  static const char f_entry[] BDE_DC = "%u %u %u %u %u %u\n";
+  size_t at = (size_t)snprintf(text, kJoinText, f_summary, snapshot->count, snapshot->dropped);
+  for (unsigned i = 0; i < snapshot->count && at < kJoinText; ++i) {
+    const struct sheng_join_record *r = &snapshot->rows[i];
+    int n = snprintf(text + at, kJoinText - at, f_entry, r->time_ms, r->event, r->a, r->b, r->c, r->d);
+    if (n <= 0 || (size_t)n >= kJoinText - at) { at = kJoinText; break; }
+    at += (size_t)n;
+  }
+#pragma clang diagnostic pop
+  const int error = at < kJoinText ? SYSCTL_OUT(req, text, at + 1) : EOVERFLOW;
+  IOFreeData(text, kJoinText);
+  IOFreeData(snapshot, sizeof *snapshot);
+  return error;
+}
+static const char d_wifi_joins[] BDE_DC = "Recent association stages, event delivery and DHCP option flags";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_wifi_joins, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_wifi_joins, "A",
+            d_wifi_joins);
+
 // Diagnostic AWDL receive variant (awdl=1 only), 0 by default. Bits 0-1 pick a test RXDMA ring selection, bit 2 turns the
 // standalone monitor vdev on, bit 3 keeps the setting, bit 4 adds MD data to RX filter mode 2, bit 5 drops the ARPA TLV,
 // bits 6-12 drop one TLV each, bit 13 starts the monitor vdev only during AWDL ROCs, bit 14 drops the station's own
@@ -84,6 +120,31 @@ static int unixnu_awdl_rxcfg SYSCTL_HANDLER_ARGS {
 static const char d_awdl_rxcfg[] BDE_DC = "AWDL receive-ring test variant";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_awdl_rxcfg, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
             NULL, 0, unixnu_awdl_rxcfg, "I", d_awdl_rxcfg);
+
+// Diagnostic selection only. A read reports the requested mode, independent
+// of hardware peer creation, channel availability, or transfer completion.
+extern uint32_t nw_awdl_get_dp_mode(void) __attribute__((weak_import));
+extern void nw_awdl_set_dp_mode(uint32_t mode) __attribute__((weak_import));
+extern int sheng_wifi_awdl_ready(void) __attribute__((weak_import));
+extern void sheng_wifi_wake(void) __attribute__((weak_import));
+static int unixnu_awdl_dp_mode SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+  unsigned awdl = 0;
+  if (!&nw_awdl_get_dp_mode || !&nw_awdl_set_dp_mode || !&sheng_wifi_awdl_ready ||
+      !&sheng_wifi_wake || !PE_parse_boot_argn("awdl", &awdl, sizeof awdl) || awdl != 1u) return ENOTSUP;
+  if (!sheng_wifi_awdl_ready()) return EBUSY;
+  int value = (int)nw_awdl_get_dp_mode();
+  if (req->newptr && req->newlen != sizeof value) return EINVAL;
+  const int result = sysctl_handle_int(oidp, &value, 0, req);
+  if (result || !req->newptr) return result;
+  if (value < 0 || value > 4) return EINVAL;
+  nw_awdl_set_dp_mode((uint32_t)value);
+  sheng_wifi_wake();
+  return 0;
+}
+static const char d_awdl_dp_mode[] BDE_DC = "Requested AWDL diagnostic data path (0..4)";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_awdl_dp_mode, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_awdl_dp_mode, "I", d_awdl_dp_mode);
 
 // One frame of the touch thread (TouchProbe.cpp) as text: its counters, the fingers it tracks and the frame's difference from the
 // reference at every node (TouchDiagExport.h). The read asks for a snapshot and waits up to two seconds for the next frame; idle, the
@@ -111,7 +172,8 @@ static int unixnu_touch_diag SYSCTL_HANDLER_ARGS {
   int error = ENOMEM;
   if (shot && text) {
     // A copy the touch thread did not write during: the sequence is even and the same before and after.
-    error = EAGAIN;
+    // XNU retries a sysctl returning EAGAIN. End a bounded failed read.
+    error = EBUSY;
     for (unsigned attempt = 0; attempt < 8 && error; ++attempt) {
       seq = __atomic_load_n(&native_touch_snapshot_seq, __ATOMIC_ACQUIRE);
       if (seq & 1) {IOSleep(1); continue;}
@@ -181,6 +243,67 @@ SYSCTL_PROC(_kern, OID_AUTO, unixnu_fairplay_diag, CTLTYPE_STRING | CTLFLAG_RD |
 // Read-only telemetry for AppleKeyStoreState selectors, per-user bag handles (< -3) and recent non-wrap calls.
 // Read with `sysctl -n kern.unixnu_aks_diag`.
 #include "AksDiagExport.h"
+extern void native_aks_store_snapshot(uint32_t out[4]) __attribute__((weak_import));
+static int unixnu_aks_store SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+    if (!native_aks_store_snapshot) return ENOTSUP;
+    uint32_t fields[4] = {0};
+    native_aks_store_snapshot(fields);
+    char line[100];
+    static const char fmt[] BDE_DC = "version=1 policy=%u data=%u load=%u sources=%u";
+    const int n = snprintf(line, sizeof line, fmt, fields[0], fields[1], fields[2], fields[3]);
+    if (n <= 0 || (size_t)n >= sizeof line) return EOVERFLOW;
+    return SYSCTL_OUT(req, line, (size_t)n + 1);
+}
+static const char d_aks_store[] BDE_DC = "Local key service storage state. No account or identity values.";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_aks_store, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_aks_store, "A", d_aks_store);
+// A mounted Data volume can still be backed only by the install seed.
+// The RamBlock state is independent of whether the local service opened.
+extern volatile uint32_t native_data_persist_state __attribute__((weak_import));
+extern volatile uint64_t native_data_persist_errors __attribute__((weak_import));
+static int unixnu_data_store SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+    if (!&native_data_persist_state || !&native_data_persist_errors) return ENOTSUP;
+    const uint32_t state = __atomic_load_n(&native_data_persist_state, __ATOMIC_ACQUIRE);
+    const uint32_t fault = __atomic_load_n(&native_data_persist_errors, __ATOMIC_ACQUIRE) ? 1u : 0u;
+    if (state > 7u || state != __atomic_load_n(&native_data_persist_state, __ATOMIC_ACQUIRE)) return EBUSY;
+    char line[64];
+    static const char fmt[] BDE_DC = "version=1 state=%u fault=%u";
+    const int n = snprintf(line, sizeof line, fmt, state, fault);
+    if (n <= 0 || (size_t)n >= sizeof line) return EOVERFLOW;
+    return SYSCTL_OUT(req, line, (size_t)n + 1);
+}
+static const char d_data_store[] BDE_DC = "Data overlay mode and I/O error flag";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_data_store, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_data_store, "A", d_data_store);
+
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+#include "ShengSlotObserver.h"
+extern int sheng_slot_status(char *, size_t) __attribute__((weak_import));
+static int unixnu_boot_slots SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+    // Storage access is explicit, privileged and absent from normal sysctl
+    // enumeration. Size queries never touch the storage controller.
+    if (req->newptr || kauth_cred_getuid(kauth_cred_get()) != 0) return EPERM;
+    if (!sheng_slot_status) return ENOTSUP;
+    // This transport shares the live root controller. A controller
+    // timeout can stop root I/O. Require a dedicated diagnostic boot.
+    unsigned enabled = 0;
+    if (!PE_parse_boot_argn("sheng-slot-read", &enabled, sizeof enabled) || enabled != 1u)
+        return ENOTSUP;
+    char line[SHENG_SLOT_STATUS_BYTES] = {0};
+    if (!req->oldptr) return SYSCTL_OUT(req, line, sizeof line);
+    if (req->oldlen < sizeof line) return ENOMEM;
+    const int error = sheng_slot_status(line, sizeof line);
+    if (error) return error == EAGAIN ? EBUSY : error;
+    if (!line[0] || line[sizeof line - 1]) return EIO;
+    return SYSCTL_OUT(req, line, sizeof line);
+}
+static const char d_boot_slots[] BDE_DC = "Explicit read of sheng boot GPT counters. No partition writes.";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_boot_slots, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_MASKED,
+            NULL, 0, unixnu_boot_slots, "A", d_boot_slots);
+#endif
 extern _Bool native_aks_state_enabled(void) __attribute__((weak_import));
 extern uint32_t native_aks_lock_state(void) __attribute__((weak_import));
 extern int native_aks_per_user_not_found(void) __attribute__((weak_import));
@@ -685,6 +808,24 @@ extern volatile uint32_t native_touch_frames __attribute__((weak_import));
 extern volatile int native_touch_error __attribute__((weak_import));
 extern volatile uint32_t native_touch_irq_stats[4] __attribute__((weak_import));
 extern volatile uint32_t native_touch_wake_diag[6] __attribute__((weak_import));
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+extern size_t sheng_pen_diag_format(char *buf, size_t cap) __attribute__((weak_import));
+extern volatile uint32_t sheng_pen_tip_down __attribute__((weak_import));
+extern volatile uint32_t sheng_pen_tip_up __attribute__((weak_import));
+extern volatile uint32_t sheng_pen_ble_stale_ms __attribute__((weak_import));
+extern volatile uint32_t sheng_pen_tap_slop __attribute__((weak_import));
+extern volatile uint32_t sheng_pen_str_min __attribute__((weak_import));
+extern volatile uint32_t sheng_pen_lift_drop __attribute__((weak_import));
+extern volatile uint32_t sheng_pen_pscale __attribute__((weak_import));
+extern volatile uint32_t sheng_pen_tilt_scale __attribute__((weak_import));
+extern volatile uint32_t sheng_pen_pmax __attribute__((weak_import));
+extern volatile uint32_t sheng_pen_barrel_btns __attribute__((weak_import));
+extern volatile uint32_t sheng_pen_hover_move __attribute__((weak_import));
+extern volatile uint32_t sheng_pen_pre_anchor_str __attribute__((weak_import));
+extern volatile uint32_t sheng_pen_filt_min_mhz __attribute__((weak_import));
+extern volatile uint32_t sheng_pen_filt_beta __attribute__((weak_import));
+extern volatile uint32_t sheng_pen_decode_min __attribute__((weak_import));
+#endif
 extern volatile uint32_t native_touch_detect[3] __attribute__((weak_import));
 extern volatile uint32_t native_touch_filter[5] __attribute__((weak_import));
 extern uint32_t native_touch_pin_level(void) __attribute__((weak_import));
@@ -768,7 +909,7 @@ static int unixnu_panel_hz SYSCTL_HANDLER_ARGS {
   if (error || !req->newptr) return error;
   return sheng_panel_rate_control(1, value) < 0 ? EINVAL : 0;
 }
-static const char d_panel_hz[] BDE_DC = "Confirmed panel refresh rate; set 60 or 120 (needs boot argument panel-hz)";
+static const char d_panel_hz[] BDE_DC = "Confirmed panel Hz. panel-auto=1: 0 auto, 60/120 manual. panel-hz: 60/120 manual.";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_panel_hz, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             NULL, 0, unixnu_panel_hz, "I", d_panel_hz);
 
@@ -803,6 +944,23 @@ static const char d_bright_save[] BDE_DC = "Bright-screen CPU/DDR/GPU idle saver
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_bright_save, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             NULL, 0, unixnu_bright_save, "I", d_bright_save);
 
+extern int sheng_sleep_timer_active(void) __attribute__((weak_import));
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+extern int sheng_sleep_diag(char *, unsigned) __attribute__((weak_import));
+static int unixnu_sleep_diag SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  if (!&sheng_sleep_diag) return ENOTSUP;
+  char row[768] = {0};
+  int n = sheng_sleep_diag(row, sizeof row);
+  if (n <= 0) return ENOTSUP;
+  if ((size_t)n >= sizeof row || row[n]) return EIO;
+  return SYSCTL_OUT(req, row, (size_t)n + 1);
+}
+static const char d_sleep_diag[] BDE_DC = "Platform sleep source, residency and timer observations";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_sleep_diag, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_sleep_diag, "A", d_sleep_diag);
+#endif
+
 static int unixnu_sleep_psci SYSCTL_HANDLER_ARGS {
 #pragma unused(arg1, arg2)
   if (!&armcpu_sleep_psci_control) return ENOTSUP;
@@ -812,10 +970,11 @@ static int unixnu_sleep_psci SYSCTL_HANDLER_ARGS {
   if (value < 0) return ENOTSUP;
   const int error = sysctl_handle_int(oidp, &value, 0, req);
   if (error || !req->newptr) return error;
-  if (value < 0) return EINVAL;
+  if (value != 0 && value != 0x40000004) return EINVAL;
+  if (value && (!&sheng_sleep_timer_active || sheng_sleep_timer_active())) return EBUSY;
   return armcpu_sleep_psci_control(1, (uint32_t)value) < 0 ? ENOMEM : 0;
 }
-static const char d_sleep_psci[] BDE_DC = "Platform sleep deep wait PSCI power_state (0=WFI, 0x40000004=core power-down, 0x41000044=cluster)";
+static const char d_sleep_psci[] BDE_DC = "Platform sleep (0=WFI, 0x40000004=core power-down without a wake timer)";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_sleep_psci, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             NULL, 0, unixnu_sleep_psci, "I", d_sleep_psci);
 
@@ -855,11 +1014,12 @@ extern int sheng_dp_control(int set, int value) __attribute__((weak_import));
 static int unixnu_dp_status SYSCTL_HANDLER_ARGS {
 #pragma unused(arg1, arg2)
   if (!&sheng_dp_format_report) return ENOTSUP;
-  const size_t capacity = 2048u;
+  const size_t capacity = 4096u;
   char *text = IOMallocData(capacity);
   if (!text) return ENOMEM;
   const size_t length = sheng_dp_format_report(text, capacity);
-  const int error = SYSCTL_OUT(req, text, length);
+  const int error = !length || length >= capacity - 1u || text[length] ?
+                    EOVERFLOW : SYSCTL_OUT(req, text, length + 1);
   IOFreeData(text, capacity);
   return error;
 }
@@ -898,6 +1058,43 @@ static int unixnu_usb_diag SYSCTL_HANDLER_ARGS {
 static const char d_usb_diag[] BDE_DC = "QcomDwc3 device and host state, xHCI interrupters and first failed transfers";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_usb_diag, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
             NULL, 0, unixnu_usb_diag, "A", d_usb_diag);
+
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+extern size_t sheng_uvc_report(char *, size_t) __attribute__((weak_import));
+static int unixnu_camera_diag SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  if (!&sheng_uvc_report) return ENOTSUP;
+  char row[512] = {0};
+  const size_t n = sheng_uvc_report(row, sizeof row);
+  if (!n || n >= sizeof row || row[n]) return EIO;
+  return SYSCTL_OUT(req, row, n + 1);
+}
+static const char d_camera_diag[] BDE_DC = "Camera stage, UVC transfers and rear focus state";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_camera_diag, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_camera_diag, "A", d_camera_diag);
+#endif
+
+extern volatile uint32_t qcom_dwc3_sleep_stats[7] __attribute__((weak_import));
+static int unixnu_usb_sleep SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  if (!&qcom_dwc3_sleep_stats) return ENOTSUP;
+  unsigned values[7];
+  for (unsigned i = 0; i < 7; i++)
+    values[i] = __atomic_load_n(&qcom_dwc3_sleep_stats[i], __ATOMIC_ACQUIRE);
+  char row[192] = {0};
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wformat-nonliteral"
+  static const char f_usb_sleep[] BDE_DC =
+      "saved=%u parked=%u parks=%u resumes=%u busy=%u wake_failed=%u park_failed=%u\n";
+  int n = snprintf(row, sizeof row, f_usb_sleep, values[0], values[1], values[2], values[3],
+                   values[4], values[5], values[6]);
+#pragma clang diagnostic pop
+  if (n <= 0 || (size_t)n >= sizeof row) return EIO;
+  return SYSCTL_OUT(req, row, (size_t)n + 1);
+}
+static const char d_usb_sleep[] BDE_DC = "USB idle votes and transition counts";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_usb_sleep, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_usb_sleep, "A", d_usb_sleep);
 
 static int unixnu_wifi_aspm SYSCTL_HANDLER_ARGS {
 #pragma unused(arg1, arg2)
@@ -980,6 +1177,124 @@ static int unixnu_led_mode SYSCTL_HANDLER_ARGS {
 static const char d_led_mode[] BDE_DC = "Front privacy green LED mode (0=auto, 1=off, 2=on)";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_led_mode, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, unixnu_led_mode, "I",
             d_led_mode);
+
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+// The rear white torch is independent of the front microphone indicator.
+extern int sheng_torch_control(int value) __attribute__((weak_import));
+extern int sheng_torch_read(unsigned *reason, unsigned *ma, unsigned *left_ms) __attribute__((weak_import));
+static int unixnu_torch SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+  if (!sheng_torch_read || !sheng_torch_control) return ENOTSUP;
+  const int auth = unixnu_require_root(req);
+  if (auth) return auth;
+  if (req->newptr && req->newlen != sizeof(int)) return EINVAL;
+  unsigned reason, ma, left;
+  int value = sheng_torch_read(&reason, &ma, &left);
+  const int error = sysctl_handle_int(oidp, &value, 0, req);
+  if (error || !req->newptr) return error;
+  if (value != 0 && value != 1) return EINVAL;
+  return sheng_torch_control(value);
+}
+static const char d_torch[] BDE_DC = "Rear white torch (0 off, 1 on for 10 s, -1 off unconfirmed)";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_torch, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, unixnu_torch, "I", d_torch);
+
+static int unixnu_torch_diag SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  if (!sheng_torch_read) return ENOTSUP;
+  unsigned reason, ma, left;
+  const int state = sheng_torch_read(&reason, &ma, &left);
+  char line[100];
+  static const char fmt[] BDE_DC = "version=1 state=%d reason=%u target_ma=%u left_ms=%u";
+  const int n = snprintf(line, sizeof line, fmt, state, reason, ma, left);
+  if (n <= 0 || (size_t)n >= sizeof line) return EOVERFLOW;
+  return SYSCTL_OUT(req, line, (size_t)n + 1);
+}
+static const char d_torch_diag[] BDE_DC = "Read-only rear torch request and off-state telemetry";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_torch_diag, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_torch_diag, "A", d_torch_diag);
+
+extern size_t sheng_thermal_summary(char *line, size_t cap) __attribute__((weak_import));
+static int unixnu_soc_thermal SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  if (!sheng_thermal_summary) return ENOTSUP;
+  char line[192];
+  const size_t n = sheng_thermal_summary(line, sizeof line);
+  if (!n) return EBUSY;
+  if (n >= sizeof line) return EOVERFLOW;
+  return SYSCTL_OUT(req, line, n + 1);
+}
+static const char d_soc_thermal[] BDE_DC = "Cached CPU, GPU, memory temperatures and thermal pressure";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_soc_thermal, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_soc_thermal, "A", d_soc_thermal);
+
+static int unixnu_pen_diag SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  if (!sheng_pen_diag_format) return ENOTSUP;
+  char line[384];
+  const size_t n = sheng_pen_diag_format(line, sizeof line);
+  if (!n) {
+    static const char off[] BDE_DC = "version=1 mode=0";
+    return SYSCTL_OUT(req, off, sizeof off);
+  }
+  if (n >= sizeof line) return EOVERFLOW;
+  return SYSCTL_OUT(req, line, n + 1);
+}
+static const char d_pen_diag[] BDE_DC = "Pen service, last observed link and input counts";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_pen_diag, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_pen_diag, "A", d_pen_diag);
+
+static int unixnu_pen_sysctl_u32(struct sysctl_oid *oidp, struct sysctl_req *req,
+                                 volatile uint32_t *var, uint32_t minv, uint32_t maxv) {
+  if (!var) return ENOTSUP;
+  const int auth = unixnu_require_root(req);
+  if (auth) return auth;
+  int value = (int)__atomic_load_n(var, __ATOMIC_ACQUIRE);
+  const int error = sysctl_handle_int(oidp, &value, 0, req);
+  if (error || !req->newptr) return error;
+  if (value < (int)minv || value > (int)maxv) return EINVAL;
+  __atomic_store_n(var, (uint32_t)value, __ATOMIC_RELEASE);
+  return 0;
+}
+#define UNIXNU_PEN_SYSCTL(oidname, var, minv, maxv, desc) \
+  static int oidname SYSCTL_HANDLER_ARGS { \
+    (void)arg1; (void)arg2; \
+    return unixnu_pen_sysctl_u32(oidp, req, &var, minv, maxv); \
+  } \
+  static const char d_##oidname[] BDE_DC = desc; \
+  SYSCTL_PROC(_kern, OID_AUTO, oidname, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, \
+              NULL, 0, oidname, "I", d_##oidname)
+UNIXNU_PEN_SYSCTL(unixnu_pen_tip_down, sheng_pen_tip_down, 0u, 4095u,
+                  "Stylus BLE tip-down threshold (0..4095)");
+UNIXNU_PEN_SYSCTL(unixnu_pen_tip_up, sheng_pen_tip_up, 0u, 4095u,
+                  "Stylus BLE tip-up release hysteresis (0..4095)");
+UNIXNU_PEN_SYSCTL(unixnu_pen_ble_stale_ms, sheng_pen_ble_stale_ms, 40u, 1000u,
+                  "Stylus held-contact BLE stale timeout ms (40..1000)");
+UNIXNU_PEN_SYSCTL(unixnu_pen_tap_slop, sheng_pen_tap_slop, 0u, 200u,
+                  "Stylus click-anchor deadzone in 0.1-px units (0..200)");
+UNIXNU_PEN_SYSCTL(unixnu_pen_str_min, sheng_pen_str_min, 0u, 10000u,
+                  "Stylus capacitive tipStrength contact floor (0=off, 0..10000)");
+UNIXNU_PEN_SYSCTL(unixnu_pen_lift_drop, sheng_pen_lift_drop, 0u, 90u,
+                  "Stylus 2-frame fast-lift strength drop pct (0=off, 0..90)");
+UNIXNU_PEN_SYSCTL(unixnu_pen_pscale, sheng_pen_pscale, 0u, 1u,
+                  "Stylus pressure scale mode (0=0..1 fixed, 1=0..65535 u16)");
+UNIXNU_PEN_SYSCTL(unixnu_pen_tilt_scale, sheng_pen_tilt_scale, 0u, 2u,
+                  "Stylus tilt scale mode (0=norm, 1=deg, 2=s16)");
+UNIXNU_PEN_SYSCTL(unixnu_pen_pmax, sheng_pen_pmax, 256u, 65535u,
+                  "Stylus full-scale BLE pressure max (256..65535)");
+UNIXNU_PEN_SYSCTL(unixnu_pen_barrel_btns, sheng_pen_barrel_btns, 0u, 1u,
+                  "Stylus digitizer barrel button bits (0=off, 1=on)");
+UNIXNU_PEN_SYSCTL(unixnu_pen_hover_move, sheng_pen_hover_move, 0u, 1u,
+                  "Stylus mid-air hover cursor movement (0=off, 1=on)");
+UNIXNU_PEN_SYSCTL(unixnu_pen_pre_anchor_str, sheng_pen_pre_anchor_str, 0u, 10000u,
+                  "Stylus capacitive glass-contact pre-anchor floor (0=off, 0..10000)");
+UNIXNU_PEN_SYSCTL(unixnu_pen_filt_min_mhz, sheng_pen_filt_min_mhz, 0u, 50000u,
+                  "Stylus One-Euro filter min cutoff in mHz (0=off, 0..50000)");
+UNIXNU_PEN_SYSCTL(unixnu_pen_filt_beta, sheng_pen_filt_beta, 0u, 10000u,
+                  "Stylus One-Euro filter velocity slope beta (0..10000)");
+UNIXNU_PEN_SYSCTL(unixnu_pen_decode_min, sheng_pen_decode_min, 60u, 1000u,
+                  "Stylus 0x1d capacitive decode floor (60..1000, default 260)");
+#undef UNIXNU_PEN_SYSCTL
+#endif
 
 static int unixnu_pm_settings SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
@@ -1413,6 +1728,28 @@ extern uint32_t native_dpu9_video_stats[15] __attribute__((weak_import));
 extern volatile int32_t native_dpu9_ubwc_mode __attribute__((weak_import));
 extern unsigned sheng_thermal_row(unsigned index, char *row, unsigned size) __attribute__((weak_import));
 
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+// Optional encoder-only counts. Generic vt_host_* counts include decode traffic.
+#include "ShengVideoEncoder.h"
+static int unixnu_video_enc_diag SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  struct sheng_video_encoder_stats snapshot = {0};
+  if (!sheng_video_encoder_snapshot(&snapshot)) {
+    static const char disabled[] BDE_DC = "version=1 enabled=0";
+    return SYSCTL_OUT(req, disabled, sizeof disabled);
+  }
+  char line[160];
+  static const char fmt[] BDE_DC = "version=1 enabled=1 starts=%u accepted=%u queued=%u errors=%u dropped=%u";
+  const int n = snprintf(line, sizeof line, fmt,
+      snapshot.starts, snapshot.accepted, snapshot.queued, snapshot.errors, snapshot.dropped);
+  if (n <= 0 || (size_t)n >= sizeof line) return EOVERFLOW;
+  return SYSCTL_OUT(req, line, (size_t)n + 1);
+}
+static const char d_video_enc[] BDE_DC = "Read-only sheng VideoToolbox encoder reply counters";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_video_enc_diag, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+            NULL, 0, unixnu_video_enc_diag, "A", d_video_enc);
+#endif
+
 // Live read-only display/GPU telemetry snapshot for SSH 120 Hz A/B benchmarking without rebooting into linux-log.
 // Read with `sysctl -n kern.unixnu_disp_diag` and `sysctl -b kern.unixnu_p1disp01 > p1disp01.bin`.
 static int unixnu_p1disp01 SYSCTL_HANDLER_ARGS {
@@ -1745,6 +2082,16 @@ static int unixnu_disp_diag SYSCTL_HANDLER_ARGS {
            &native_touch_filter ? native_touch_filter[1] : 0u, &native_touch_filter ? native_touch_filter[2] : 0u,
            native_touch_pin_level ? native_touch_pin_level() : 2u);
   }
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+  if (&sheng_pen_diag_format) {
+    char prow[384];
+    prow[0] = '\0';
+    if (sheng_pen_diag_format(prow, sizeof prow) && prow[0]) {
+      static const char f_pen[] BL_DC_STR = "[pen] %s\n";
+      DD_PUT(f_pen, prow);
+    }
+  }
+#endif
 #pragma clang diagnostic pop
   text[len] = 0;
   const int error = SYSCTL_OUT(req, text, len);

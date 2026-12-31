@@ -5,6 +5,7 @@ import gzip
 import hashlib
 import json
 import os
+import plistlib
 from pathlib import Path
 import re
 import struct
@@ -38,6 +39,14 @@ OLD_COMMIT = '2a3fb9c965ef56f256a97c9b5736a245a2522fc8'
 OLD_ARCHIVE = '500f339b09e7312bfaaba7907e84e6d89305e94e9a008efa8d02e6dd56cf1f36'
 RC1_IMAGE = '725414134021542044ad7b21120e2bc619a9bc9e9bae159670886f7dea45feea'
 STAMP = re.compile(rb'sheng/26C5035r/8gb/16k/([0-9a-f]{40})\x00')
+VARIANT = re.compile(rb'sheng-features/v1/encoder=([01])\x00')
+WIFI = 'bin/unixnu-wpa_supplicant'
+WIFI_CONF = 'etc/wifi/wpa_supplicant.conf'
+WIFI_JOB = 'Library/LaunchDaemons/org.unixnu.wifi.supplicant.plist'
+AUDIO = 'Library/Audio/Plug-Ins/HAL/ShengAudio.driver/Contents/MacOS/ShengAudio'
+METAL = 'GPUBundles/NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal'
+RUNTIME_FILES = {WIFI, WIFI_JOB, WIFI_CONF, AUDIO, METAL}
+INSTALLED = {'supplicant': WIFI, 'launchd': WIFI_JOB, 'config': WIFI_CONF, 'audio': AUDIO, 'metal': METAL}
 ARGS_SHA = 'aabcc4cc4df27a3ed8121e576f9480867b18b09f68de3277b968bba5deefc3b4'
 FORK = 'DamienZCollins/UniXNU-sheng'
 BRANCH = 'sheng-8g-v112-aks-defaults-20261231'
@@ -50,6 +59,16 @@ def require(test, message):
 
 def digest(data):
     return hashlib.sha256(data).hexdigest()
+
+
+def read_record(path):
+    """Reject duplicate JSON keys at every level before comparing build records."""
+    def unique(pairs):
+        fields = dict(pairs)
+        require(len(fields) == len(pairs), 'Duplicate JSON key in build record')
+        return fields
+
+    return json.loads(path.read_bytes(), object_pairs_hook=unique)
 
 
 def profile():
@@ -97,9 +116,22 @@ def unpack(image):
     return image[:PAGE], arm[:pos], dtb, entries, raw
 
 
-def check_addon(addon, manifest):
+def check_board_addon(addon):
+    radio = read_record(ROOT / 'firmware/wcn7850/manifest.json')['files']
+    require(set(radio) == {'amss.bin', 'm3.bin', 'board-2.bin', 'board.bin'}, 'Incomplete Wi-Fi firmware manifest')
+    header = (ROOT / 'package/WifiFirmware.h').read_text(encoding='utf-8')
+    prefix = re.findall(r'^#define SHENG_WIFI_FIRMWARE_PREFIX "([^"]+)"$', header, re.M)
+    require(prefix == ['firmware/ath12k/WCN7850/hw2.0'], 'Unexpected WCN7850 directory')
+    check_addon(addon, read_record(ROOT / 'firmware/fingerprint/manifest.json'),
+                wireless={prefix[0] + '/' + k:v for k,v in radio.items()})
+    print('PASS four Wi-Fi firmware files in the packaged runtime')
+
+
+def check_addon(addon, manifest, runtime=None, *, wireless=None):
     """Check the installed service copies, stock firmware and release-only inputs."""
     wanted = {manifest['prefix'] + '/' + name: spec for name, spec in manifest['files'].items()}
+    if wireless:
+        wanted.update(wireless)
     services = {'fingerprint/sheng-biometricd', 'libexec/biometrickitd'}
     manual = 'test/share/manual-session'  # Also present on a normal desktop without test agents.
     service_hashes = set()
@@ -122,8 +154,8 @@ def check_addon(addon, manifest):
         seen.add(name)
         offset += length + (-length % 8)
         require(offset + packed <= len(addon), 'Truncated addon data')
-        if name in wanted or name in services or name == manual:
-            require(0 < size <= 16 * CHUNK, 'Invalid addon member size')
+        if name in wanted or name in services or name == manual or (runtime is not None and name in RUNTIME_FILES):
+            require(0 < size <= (128 if name == METAL else 16) * CHUNK, 'Invalid addon member size')
             stream = zlib.decompressobj()
             try:
                 data = stream.decompress(addon[offset:offset+packed], size + 1)
@@ -135,17 +167,37 @@ def check_addon(addon, manifest):
             elif name in wanted:
                 spec = wanted[name]
                 require(size == spec['bytes'] and digest(data) in [spec['sha256'], *spec.get('alt_sha256', [])],
-                        'Unrecognized fingerprint firmware')
-            else:
+                        'Unrecognized peripheral firmware')
+            elif name in services:
                 require(mode & 0o111 and size >= 32 and data[:8] == b'\xcf\xfa\xed\xfe\x0c\0\0\x01'
                         and struct.unpack_from('<I', data, 12)[0] == 2, 'Expected an executable arm64 service')
                 service_hashes.add(digest(data))
+            else:
+                if name == WIFI_CONF:
+                    require(data == b'# Networks arrive from the native Wi-Fi control channel.\nap_scan=1\n',
+                            'Unexpected network configuration in the release')
+                elif name == WIFI_JOB:
+                    job = plistlib.loads(data)
+                    require(isinstance(job, dict) and job == {
+                        'Label': 'org.unixnu.wifi.supplicant', 'RunAtLoad': True, 'KeepAlive': True,
+                        'ProgramArguments': ['/private/var/ngpu/' + WIFI, '-Dsheng', '-ien0',
+                                             '-c/private/var/ngpu/' + WIFI_CONF, '-q'],
+                        'StandardOutPath': '/dev/null', 'StandardErrorPath': '/dev/null',
+                        'ThrottleInterval': 3, 'UserName': 'root', 'Umask': 0o77, 'ProcessType': 'Interactive',
+                    } and job['RunAtLoad'] is True and job['KeepAlive'] is True, 'Unexpected wireless service')
+                else:
+                    require(mode & 0o111 and size >= 32 and data[:8] == b'\xcf\xfa\xed\xfe\x0c\0\0\x01'
+                            and struct.unpack_from('<I', data, 12)[0] == (2 if name == WIFI else 8),
+                            'Expected an arm64 executable or runtime bundle')
+                    if name == AUDIO:
+                        require(b'ShengAudioMicrophone\x00' in data, 'Separate microphone endpoint missing')
+                runtime[name] = digest(data)
         offset += packed + (-packed % 8)
     require(offset == len(addon) and manual in seen and wanted.keys() <= seen and services <= seen and len(service_hashes) == 1,
-            'Missing fingerprint firmware or service, or invalid addon length')
+            'Missing peripheral firmware or service, or invalid addon length')
 
 
-def inspect_files(fs):
+def inspect_files(fs, details=None):
     paths = list(fs.walk.files())
     require(len(paths) == len(FILES) + 1 and set(paths) == FILES | {CONFIG}, 'Unexpected payload file set')
     config = fs.readbytes(CONFIG)
@@ -164,18 +216,32 @@ def inspect_files(fs):
                 stamps = set(STAMP.findall(blob))
                 require(len(stamps) == 1, 'Missing or conflicting maintenance kernel revision')
                 commit = stamps.pop().decode()
+                if details is not None:
+                    variants = VARIANT.findall(blob)
+                    if variants or b'sheng-features/' in blob:
+                        require(len(variants) == 1 and blob.count(b'sheng-features/') == 1,
+                                'Invalid maintenance feature marker')
+                        details['encoder'] = variants[0] == b'1'
+                        details['runtime'] = {}
         if path == KERNEL + '.gpuaddon':
-            check_addon(blob, json.loads((ROOT / 'firmware/fingerprint/manifest.json').read_bytes()))
+            runtime = details.get('runtime') if details is not None else None
+            check_addon(blob, read_record(ROOT / 'firmware/fingerprint/manifest.json'), runtime)
+            if runtime is not None:
+                require(set(runtime) == RUNTIME_FILES, 'Release runtime is incomplete')
     return config, seed, hashes, commit
 
 
-def inspect(raw):
+def visit_payload(raw, callback):
     from pyfatfs.PyFatFS import PyFatFS
     with tempfile.TemporaryDirectory() as tmp:
         volume = Path(tmp) / 'payload.fat'
         volume.write_bytes(raw)
         with PyFatFS(str(volume), read_only=True) as fs:
-            return inspect_files(fs)
+            return callback(fs)
+
+
+def inspect(raw, details=None):
+    return visit_payload(raw, lambda fs: inspect_files(fs, details))
 
 
 def maintenance_menu(config, old):
@@ -242,7 +308,23 @@ def check_reports(boot, payload, release, defines, image, shim, dtb, raw, hashes
         require(payload[key + '_sha256'] == hashes[name], f'Build input mismatch: {key}')
 
 
-def verify_source(work, image, shim, dtb, raw, hashes, commit):
+def check_features(details, display, wifi, requested):
+    require(requested in ('0','1') and details.get('encoder') is (requested == '1') and
+            display.get('qcom_iris_encoder_enabled') is details['encoder'] and
+            display.get('page_size') == 16384 and all(display.get(name) is True for name in
+                ('sheng_dpu9_frontend', 'sheng_pen_hid', 'sheng_uvc', 'sheng_usb_restore')),
+            'Selected video and display settings do not match the built kernel')
+    require(wifi.get('built') is True and wifi.get('target') == 'macos27' and
+            re.fullmatch(r'[0-9a-f]{40}', wifi.get('cdhash', '')) and display.get('sheng_wifi_owner') == wifi['cdhash'] and
+            wifi.get('sheng_open_join') is True and wifi.get('daemons_prefix') == 'Library/LaunchDaemons' and
+            wifi.get('sheng_external_eap_adapter') is True and wifi.get('external_eap_default') is False,
+            'Incorrect Wi-Fi runtime profile')
+    for name in (WIFI, WIFI_CONF, WIFI_JOB):
+        file = name.replace('Library/LaunchDaemons/', 'daemons/')
+        require(wifi['files'][file] == details['runtime'][name], 'Wi-Fi runtime differs from its source report')
+
+
+def verify_source(work, image, shim, dtb, raw, hashes, commit, details):
     require(commit != OLD_COMMIT and commit == os.environ.get('SHENG_MAINTENANCE_COMMIT'),
             'Missing or unexpected maintenance build ID')
     require(commit == subprocess.check_output(['git', '-C', ROOT, 'rev-parse', 'HEAD'], text=True).strip(),
@@ -251,21 +333,41 @@ def verify_source(work, image, shim, dtb, raw, hashes, commit):
     fd = ROOT.parent / 'uefi-sheng' / board['firmware']['fd'].format(target='DEBUG')
     reports = [work / 'boot/boot.json', work / 'payload/payload.json', work / 'package.manifest.json',
                fd.parents[1] / '.unixnu-defines.json']
-    boot, payload, release, defines = (json.loads(p.read_bytes()) for p in reports)
+    boot, payload, release, defines = (read_record(p) for p in reports)
     require(digest(fd.read_bytes()) == boot['fd_sha256'], 'Built firmware differs from its report')
     check_reports(boot, payload, release, defines, image, shim, dtb, raw, hashes)
+    display = read_record(work / 'tree/build/native-legacy-display/build-report.json')
+    wifi = read_record(work / 'runtime/wifi-service.json')
+    check_features(details, display, wifi, os.environ.get('UNIXNU_QCOM_IRIS_ENABLE_ENCODER', '0'))
+    metal = work / 'tree/build/native-metal-plugin-macos27' / METAL.removeprefix('GPUBundles/')
+    require(digest(metal.read_bytes()) == details['runtime'][METAL], 'NativeMetal plugin differs from its build')
+    import runpy
+    check = runpy.run_path(str(ROOT / 'scripts/check-sheng-hid-bindings.py'))['check']
+    def inspect_board(fs):
+        check(fs.readbytes(KERNEL), ROOT.parent / 'UniXNU', board=True)
+        check_board_addon(fs.readbytes(KERNEL + '.gpuaddon'))
+    visit_payload(raw, inspect_board)
 
 
 def repack(image, old, work=None):
-    from uefi_firmware import efi_compressor as efi
     header, shim, dtb, entries, raw = unpack(image)
-    config, _, hashes, commit = inspect(raw)
+    details = {}
+    config, _, hashes, commit = inspect(raw, details)
     if old:
         require(digest(image) == OLD_IMAGE and commit == OLD_COMMIT, 'Expected the verified reference boot')
     else:
         require(work is not None, 'Source build metadata required')
-        verify_source(work, image, shim, dtb, raw, hashes, commit)
+        verify_source(work, image, shim, dtb, raw, hashes, commit, details)
     new = maintenance_menu(config, old)
+    result = _replace_menu(header, shim, dtb, entries, raw, config, new, hashes, commit)
+    verify_menu(new)
+    return result, record(result, new, hashes, commit, details)
+
+
+def _replace_menu(header, shim, dtb, entries, raw, config, new, hashes, commit):
+    """Replace a previously validated menu within its original allocation and compare every decoded byte."""
+    from uefi_firmware import efi_compressor as efi
+    require(len(config) == len(new), 'Replacement menu must fit exactly')
     require(raw.count(config) == 1, 'Expected one contiguous menu')
     offset = raw.index(config)
     raw[offset:offset+len(config)] = new
@@ -291,15 +393,18 @@ def repack(image, old, work=None):
             dtb == t2 and raw == raw2, 'Repacked image failed round trip')
     config2, _, hashes2, commit2 = inspect(raw2)
     require(config2 == new and hashes == hashes2 and commit2 == commit, 'Non-menu payload changed')
-    verify_menu(config2)
-    return result, record(result, config2, hashes2, commit2)
+    return result
 
 
-def record(image, config, hashes, commit):
-    return dict(schema=1, device='sheng', profile=PROFILE, ram_gb=8, cpu_page_bytes=16384,
+def record(image, config, hashes, commit, details=None):
+    meta = dict(schema=1, device='sheng', profile=PROFILE, ram_gb=8, cpu_page_bytes=16384,
                 kernel_commit=commit, kind='reference-repack' if commit == OLD_COMMIT else 'source',
                 image_bytes=len(image), image_sha256=digest(image), menu_sha256=digest(config),
                 files=hashes)
+    if details:
+        installed = {key: details['runtime'][name] for key, name in INSTALLED.items()}
+        meta.update(schema=2, features=dict(encoder=details['encoder'], installed=installed))
+    return meta
 
 
 def verify(path, expected_commit=None, expected_sha256=None):
@@ -311,14 +416,16 @@ def verify(path, expected_commit=None, expected_sha256=None):
     line = f'{image_sha}  {NAME}'
     require(path.with_suffix('.img.sha256').read_text(encoding='ascii').strip() == line,
             'SHA256 sidecar mismatch')
-    config, _, hashes, commit = inspect(unpack(image)[-1])
+    details = {}
+    config, _, hashes, commit = inspect(unpack(image)[-1], details)
     verify_menu(config)
     if expected_commit is not None:
         require(commit == expected_commit, 'Unexpected kernel source commit')
     meta = path.with_name(MANIFEST)
     if meta.exists() or image_sha != RC1_IMAGE:
         require(meta.is_file() and meta.stat().st_size <= 16384, 'Build record missing or oversized')
-        require(json.loads(meta.read_bytes()) == record(image, config, hashes, commit),
+        stored = read_record(meta)
+        require(json.dumps(stored, sort_keys=True) == json.dumps(record(image, config, hashes, commit, details), sort_keys=True),
                 'Build record mismatch')
     print(f'{line}  kernel_commit={commit}  bytes={len(image)}')
     print('Verified boot structure, menu, named payload files, original seed and fingerprint inputs.')

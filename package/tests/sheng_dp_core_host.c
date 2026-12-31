@@ -255,6 +255,7 @@ static void test_dpcd_and_edid(void)
     CHECK(info.width_cm == 60u && info.height_cm == 34u);
     CHECK(strcmp(info.name, "DELL U2723QE") == 0);
     CHECK(info.audio_supported == 1u && info.audio_max_ch == 8u && info.audio_lpcm_48k == 1u);
+    CHECK(info.lpcm_stereo_48k_depths == 7u);
     CHECK(info.mode_count == 2u);
     CHECK(info.modes[0].h_active == 3840u && info.modes[0].v_active == 2160u && info.modes[0].refresh_hz == 60u && info.modes[0].preferred == 1u);
     CHECK(info.modes[1].h_active == 2560u && info.modes[1].v_active == 1440u && info.modes[1].refresh_hz == 60u && info.modes[1].preferred == 0u);
@@ -287,11 +288,95 @@ static void test_dpcd_and_edid(void)
     const size_t n = sheng_dp_format_status(full, sizeof(full), &snap);
     CHECK(n > 0u && n < sizeof(full));
     CHECK(strstr(full, "mode[0] 1920x1080@60") != NULL);
+    CHECK(strstr(full, "audio=0(0ch) modes=1\n") != NULL);
+    CHECK(strstr(full, "dp-audio") == NULL);
     CHECK(strstr(full, "link trained=1") != NULL);
     CHECK(strstr(full, "ur=7") != NULL);
     char tiny[24];
     const size_t nt = sheng_dp_format_status(tiny, sizeof(tiny), &snap);
     CHECK(nt < sizeof(tiny) && tiny[sizeof(tiny) - 1] == '\0');
+    // AudioReach may have a DP module while the attached monitor has no LPCM.
+    snap.audio_boot_amdb = "present";
+    CHECK(sheng_dp_format_status(full, sizeof(full), &snap) < sizeof(full) - 1u);
+    CHECK(strstr(full, "audio=0(0ch) modes=1\ndp-audio boot-amdb=present\nmode[0]") != NULL);
+    const size_t cut = (size_t)(strstr(full, "boot-amdb") - full) + 5u;
+    CHECK(sheng_dp_format_status(full, cut, &snap) == cut - 1u && full[cut - 1u] == '\0');
+}
+
+static void test_edid_lpcm(void)
+{
+    uint8_t edid[384] = {0, 255, 255, 255, 255, 255, 255, 0};
+    edid[126] = 1u;
+    finalize_edid_checksum(edid);
+    uint8_t *cta = edid + 128;
+    struct ShengDpEdidInfo info;
+    static const struct {
+        uint8_t revision, offset, flags, block[7], channels, depths;
+    } cases[] = {
+        {3, 0, 0x40, {0x23, 9, 4, 4}, 2, 1}, // zero offset: only the Basic Audio flag counts
+        {2, 8, 0x40, {0x23, 9, 4, 4}, 2, 1}, // pre-v3 reserved bytes are not data blocks
+        {3, 4, 0x40, {0}, 2, 1},
+        {3, 8, 0, {0x23, 9, 4, 4}, 2, 4},    // 48 kHz, 24 bits only
+        {3, 8, 0, {0x23, 15, 4, 2}, 8, 2},   // eight channels includes stereo
+        {3, 8, 0, {0x23, 17, 4, 7}, 0, 0},   // AC-3
+        {3, 8, 0, {0x23, 9, 4, 8}, 0, 0},    // no LPCM bit depth
+        {3, 8, 0, {0x23, 9, 128, 7}, 0, 0},  // no sample rate
+        {3, 7, 0, {0x23, 9, 4, 7}, 0, 0},    // crosses the DTD boundary
+        {3, 9, 0, {0x24, 9, 4, 7, 0}, 0, 0}, // incomplete last descriptor
+        {3, 11, 0, {0x26, 15, 2, 4, 8, 4, 7}, 8, 0}, // 44.1 kHz surround plus 48 kHz mono
+        {3, 11, 0, {0x26, 15, 2, 4, 9, 4, 1}, 8, 1}, // 24 bits at 44.1 kHz only
+        {3, 11, 0, {0x26, 9, 4, 4, 9, 4, 1}, 2, 5},  // two valid stereo descriptors
+    };
+    cta[0] = 2u;
+    for (unsigned i = 0u; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        cta[1] = cases[i].revision;
+        cta[2] = cases[i].offset;
+        cta[3] = cases[i].flags;
+        memcpy(cta + 4, cases[i].block, sizeof(cases[i].block));
+        finalize_edid_checksum(cta);
+        CHECK(sheng_dp_edid_parse(edid, 256u, &info));
+        CHECK(info.audio_supported == (cases[i].channels != 0u));
+        CHECK(info.audio_max_ch == cases[i].channels);
+        CHECK(info.audio_lpcm_48k == (cases[i].depths != 0u));
+        CHECK(info.lpcm_stereo_48k_depths == cases[i].depths);
+    }
+
+    // A valid second block only contributes when declared, complete and checksummed.
+    uint8_t *extra = edid + 256;
+    const uint8_t pcm16_24[] = {2, 3, 8, 0x40, 0x23, 9, 4, 4};
+    const uint8_t pcm20[] = {2, 3, 8, 0, 0x23, 9, 4, 2};
+    memset(cta, 0, 128u);
+    memcpy(cta, pcm16_24, sizeof(pcm16_24));
+    finalize_edid_checksum(cta);
+    memcpy(extra, pcm20, sizeof(pcm20));
+    finalize_edid_checksum(extra);
+    CHECK(sheng_dp_edid_parse(edid, sizeof(edid), &info) && info.lpcm_stereo_48k_depths == 5u);
+    edid[126] = 2u;
+    finalize_edid_checksum(edid);
+    CHECK(sheng_dp_edid_parse(edid, sizeof(edid) - 1u, &info) && info.lpcm_stereo_48k_depths == 5u);
+    extra[127] ^= 1u;
+    CHECK(sheng_dp_edid_parse(edid, sizeof(edid), &info) && info.lpcm_stereo_48k_depths == 5u);
+    extra[127] ^= 1u;
+    CHECK(sheng_dp_edid_parse(edid, sizeof(edid), &info) && info.lpcm_stereo_48k_depths == 7u);
+
+    struct ShengDpStatusSnapshot snap;
+    memset(&snap, 0, sizeof(snap));
+    snap.edid = info;
+    snap.dpu_active = 1u;
+    for (unsigned i = 1u; i < SHENG_DP_MAX_MODES; ++i) {
+        snap.edid.modes[i] = info.modes[0];
+        snap.edid.modes[i].preferred = 0u;
+        snap.edid.modes[i].refresh_hz += (uint16_t)i;
+    }
+    snap.edid.mode_count = SHENG_DP_MAX_MODES;
+    snap.audio_boot_amdb = "unqueried";
+    char report[2048];
+    const size_t n = sheng_dp_format_status(report, sizeof(report), &snap);
+    CHECK(n == strlen(report) && n < sizeof(report) - 1u);
+    CHECK(strstr(report, "audio=1(2ch) modes=16 lpcm2x48k=16/20/24\n") != NULL);
+    CHECK(strstr(report, "dp-audio boot-amdb=unqueried\nmode[0]") != NULL);
+    CHECK(strstr(report, "mode[15] 1920x1080@75") != NULL);
+    CHECK(sheng_dp_edid_parse(edid, 128u, &info) && !info.audio_supported && !info.lpcm_stereo_48k_depths);
 }
 
 static void test_phase2_link_math_and_training(void)
@@ -559,6 +644,40 @@ static void test_phase3_ubwc_sspp_encoding(void)
 }
 
 // A dock whose HDMI output follows a new mode answers "no display" or "link not locked" for a moment. Only an answer that stays bad is a loss.
+static void test_hidpi_4k(void)
+{
+    struct ShengScalePlan p;
+    const uint32_t limit = 64u  <<  20, va = 0x90000000u;
+    CHECK(sheng_hidpi_plan(5120, 2880, 3840, 2160, 20480, 58982400, va, 3u << 16, &p));
+    CHECK(p.src == ((2880u << 16)|2560u) && p.dst == ((2160u << 16)|1920u));
+    CHECK(p.dx == 2796202u && p.dy == p.dx);
+    CHECK(SHENG_HIDPI_LAYER == 0x09000080u);
+    CHECK(SHENG_HIDPI_FETCH == 0xc0000u && SHENG_HIDPI_FLUSH == 0x40004u);
+    CHECK(sheng_hidpi_plan(4608, 2592, 3840, 2160, 18432, limit, va, 0, &p));
+    CHECK(sheng_hidpi_plan(3200, 1800, 3840, 2160, 12800, limit, va, 0, &p));
+    CHECK(!sheng_hidpi_plan(3840, 2160, 3840, 2160, 15360, limit, va, 0, &p));
+    CHECK(!sheng_hidpi_plan(5120, 2880, 2560, 1440, 20480, limit, va, 0, &p));
+    CHECK(!sheng_hidpi_plan(5120, 2880, 3840, 2160, 20480, limit, va, 1u << 18, &p));
+    CHECK(!sheng_hidpi_plan(5120, 2880, 3840, 2160, 20480, limit, va, 1u << 19, &p));
+    CHECK(!sheng_hidpi_plan(5120, 2880, 3840, 2160, 20480, limit + 1, va, 0, &p));
+    CHECK(!sheng_hidpi_plan(5120, 2880, 3840, 2160, 20480, 58982399, va, 0, &p));
+    CHECK(!sheng_hidpi_plan(5120, 2880, 3840, 2160, 20479, limit, va, 0, &p));
+    CHECK(!sheng_hidpi_plan(5120, 2880, 3840, 2160, 0, limit, va, 0, &p));
+    CHECK(!sheng_hidpi_plan(5120, 2880, 3840, 2160, 20480, limit, va + 1, 0, &p));
+    CHECK(!sheng_hidpi_plan(5120, 2880, 3840, 2160, 20480, limit, 0xff000000u, 0, &p));
+    CHECK(!sheng_hidpi_plan(5120, 2880, 3840, 2160, 20480, limit, 0, 0, &p));
+    CHECK(!sheng_hidpi_plan(5120, 2880, 3840, 2160, 20482, limit, va, 0, &p));
+    CHECK(!sheng_hidpi_plan(5120, 2880, 3840, 2160, 20480, limit, va, 0, NULL));
+    CHECK(sheng_hidpi_plan(1920, 1080, 3840, 2160, 7680, limit, 0xfc000000u, 0, &p));
+    CHECK(!sheng_hidpi_size(1918, 1080, 3840, 2160));
+    CHECK(!sheng_hidpi_size(1920, 1079, 3840, 2160));
+    CHECK(!sheng_hidpi_size(5119, 2880, 3840, 2160));
+    CHECK(!sheng_hidpi_size(5122, 2880, 3840, 2160));
+    CHECK(!sheng_hidpi_size(5120, 2881, 3840, 2160));
+    CHECK(!sheng_hidpi_size(5120, 0, 3840, 2160));
+    CHECK(!sheng_hidpi_size(0xffffffffu, 0xffffffffu, 3840, 2160));
+}
+
 static void test_irq_settle_and_resume(void)
 {
     //                     count vec  lanes       align
@@ -672,7 +791,9 @@ int main(void)
     test_altmode_wire();
     test_mux_planners();
     test_dpcd_and_edid();
+    test_edid_lpcm();
     test_phase2_link_math_and_training();
+    test_hidpi_4k();
     test_phase3_dpu_pipeline_plan();
     test_phase3_ubwc_sspp_encoding();
     test_irq_settle_and_resume();

@@ -399,8 +399,9 @@ struct ShengDpEdidInfo {
     char     name[16];
     uint8_t  audio_supported;
     uint8_t  audio_max_ch;
-    uint8_t  audio_lpcm_48k;
+    uint8_t  audio_lpcm_48k; // stereo at 48 kHz with at least one advertised sample size
     uint8_t  mode_count;
+    uint8_t  lpcm_stereo_48k_depths; // CTA LPCM SAD byte 3 bits 0..2 correspond to 16, 20 and 24 bits
     struct ShengDpTiming modes[SHENG_DP_MAX_MODES];
 };
 
@@ -534,11 +535,13 @@ struct ShengDpStatusSnapshot {
     uint8_t  dpu_ubwc_active;
     uint32_t dpu_flips;
     uint32_t dpu_ubwc_flips;
+    uint32_t scaler_width, scaler_height, scaler_flips, scaler_rejects;
     uint32_t dpu_ubwc_errors;
     uint32_t dpu_ubwc_last_err;
     uint32_t dpu_frames;
     uint32_t ext_vblanks;
     uint32_t ext_underruns;
+    const char *audio_boot_amdb; // Optional immutable label from AudioProbe, only in the report copy.
 };
 
 // ---- Pure-C helpers ----
@@ -878,6 +881,29 @@ static inline int sheng_dp_find_mode(const struct ShengDpTiming *modes, unsigned
         }
     }
     return -1;
+}
+
+// Pick one lower-bandwidth alternative from the filtered EDID list. Prefer
+// ordinary 1080p/60, then 720p/60, then the lowest pixel clock. Never invent
+// a timing that this sink did not advertise.
+static inline int sheng_dp_recovery_mode(const struct ShengDpTiming *modes, unsigned count, unsigned failed)
+{
+    if (!modes || failed >= count) return -1;
+    int best = -1;
+    unsigned rank = 0;
+    for (unsigned i = 0; i < count; ++i) {
+        const struct ShengDpTiming *m = &modes[i];
+        if (!m->pixel_clock_khz || m->pixel_clock_khz >= modes[failed].pixel_clock_khz ||
+            m->h_active < 320u || m->v_active < 240u || (m->h_active & 1u)) continue;
+        const int standard = m->refresh_hz == 60u || m->refresh_hz == 59u;
+        const unsigned score = standard && m->h_active == 1920u && m->v_active == 1080u ? 3u :
+                               standard && m->h_active == 1280u && m->v_active == 720u ? 2u : 1u;
+        if (best < 0 || score > rank || (score == rank && m->pixel_clock_khz < modes[best].pixel_clock_khz)) {
+            best = (int)i;
+            rank = score;
+        }
+    }
+    return best;
 }
 
 // Whether a display that lost its link comes back in the mode it was showing. Not when that mode had just been brought back this way and
@@ -1281,6 +1307,20 @@ static inline void sheng_dp_edid_parse_dtd(struct ShengDpEdidInfo *info, const u
     sheng_dp_edid_add_mode(info, &m);
 }
 
+// CTA-861-H 7.5.2. Match channels, rate and sample sizes within one short audio descriptor.
+static inline void sheng_dp_edid_add_lpcm(struct ShengDpEdidInfo *info, uint8_t channels,
+                                           uint8_t rates, uint8_t depths)
+{
+    depths &= 0x07u;
+    if (!(rates & 0x7fu) || !depths) return;
+    info->audio_supported = 1u;
+    if (channels > info->audio_max_ch) info->audio_max_ch = channels;
+    if (channels >= 2u && (rates & 0x04u)) {
+        info->audio_lpcm_48k = 1u;
+        info->lpcm_stereo_48k_depths |= depths;
+    }
+}
+
 static inline int sheng_dp_edid_parse(const uint8_t *edid, uint32_t len, struct ShengDpEdidInfo *out)
 {
     if (!out) return 0;
@@ -1318,33 +1358,25 @@ static inline int sheng_dp_edid_parse(const uint8_t *edid, uint32_t len, struct 
         }
     }
 
-    for (uint32_t blk = 1u; (blk + 1u) * 128u <= len; ++blk) {
+    for (uint32_t blk = 1u; blk <= edid[126] && blk < len / 128u; ++blk) {
         const uint8_t *x = edid + blk * 128u;
         if (!sheng_dp_edid_checksum_ok(x)) continue;
-        if (x[0] == 0x02u && x[2] >= 4u && x[2] <= 127u) {
-            if (x[3] & 0x40u) {
-                out->audio_supported = 1u;
-                if (out->audio_max_ch < 2u) out->audio_max_ch = 2u;
-                out->audio_lpcm_48k = 1u;
-            }
+        if (x[0] == 0x02u && (x[2] == 0u || (x[2] >= 4u && x[2] <= 127u))) {
+            // Basic Audio includes 16-bit stereo. Offset zero omits both data blocks and DTDs.
+            if (x[1] >= 2u && (x[3] & 0x40u)) sheng_dp_edid_add_lpcm(out, 2u, 0x07u, 0x01u);
+            if (!x[2]) continue;
             unsigned pos = 4u;
             const unsigned dtd_off = x[2];
-            while (pos < dtd_off) {
+            while (x[1] >= 3u && pos < dtd_off) {
                 const uint8_t hdr = x[pos++];
                 const uint8_t tag = (hdr >> 5) & 0x07u;
                 const uint8_t blen = hdr & 0x1fu;
                 if (pos + blen > dtd_off) break;
-                if (tag == 1u) {
-                    for (unsigned s = 0u; s + 3u <= blen; s += 3u) {
-                        const uint8_t b0 = x[pos + s];
-                        const uint8_t b1 = x[pos + s + 1u];
-                        const uint8_t fmt = (b0 >> 3) & 0x0fu;
-                        const uint8_t ch = (uint8_t)((b0 & 0x07u) + 1u);
-                        if (fmt == 1u) {
-                            out->audio_supported = 1u;
-                            if (ch > out->audio_max_ch) out->audio_max_ch = ch;
-                            if (b1 & 0x04u) out->audio_lpcm_48k = 1u;
-                        }
+                if (tag == 1u && blen % 3u == 0u) {
+                    for (unsigned s = 0u; s < blen; s += 3u) {
+                        const uint8_t *sad = x + pos + s;
+                        if ((sad[0] & 0xf8u) != 0x08u) continue;
+                        sheng_dp_edid_add_lpcm(out, (uint8_t)((sad[0] & 7u) + 1u), sad[1], sad[2]);
                     }
                 }
                 pos += blen;
@@ -1431,6 +1463,37 @@ static inline int sheng_dp_dpu_plan_mode(const struct ShengDpTiming *m,
     out->ctl_flush_flip  = SHENG_DPU_FLUSH_DMA4 | SHENG_DPU_FLUSH_LM4 | SHENG_DPU_FLUSH_CTL |
                            (dual ? (SHENG_DPU_FLUSH_DMA5 | SHENG_DPU_FLUSH_LM5) : 0u);
     return 1;
+}
+
+// R2: source-split VIG2/3 feed both mixers. Keep 4K60 as the physical timing.
+#define SHENG_HIDPI_PIXELS (5120u * 2880u)
+#define SHENG_HIDPI_FLUSH ((1u << 2) | (1u << 18))
+#define SHENG_HIDPI_FETCH (3u << 18)
+#define SHENG_HIDPI_LAYER ((1u << 24) | (2u << 6) | (2u << 26))
+#define SHENG_HIDPI_VIG2 (SHENG_DPU_VIG0 + 0x4000u)
+#define SHENG_HIDPI_VIG3 (SHENG_DPU_VIG0 + 0x6000u)
+
+static inline bool sheng_hidpi_size(uint32_t sw, uint32_t sh, uint32_t w, uint32_t h) {
+    return w == 3840u && h == 2160u && sw >= w / 2u && sh >= h / 2u &&
+           sw <= 5120u && sh <= 2880u && !(sw & 1u) &&
+           (sw != w || sh != h);
+}
+
+struct ShengScalePlan {
+    uint32_t src, dst, dx, dy;
+};
+
+static inline bool sheng_hidpi_plan(uint32_t sw, uint32_t sh, uint32_t w, uint32_t h,
+                                    uint32_t pitch, uint32_t bytes, uint32_t va,
+                                    uint32_t busy, struct ShengScalePlan *plan) {
+    if (!plan || !sheng_hidpi_size(sw, sh, w, h) || (busy & SHENG_HIDPI_FETCH) ||
+        !va || (va & 4095u) || bytes > (64u << 20) || (uint64_t)va + bytes > (1ull << 32) ||
+        pitch < sw * 4u || pitch > 0xffffu || (pitch & 3u) || sh > bytes / pitch) return false;
+    plan->src = (sh << 16) | (sw / 2u);
+    plan->dst = (h << 16) | (w / 2u);
+    plan->dx = (uint32_t)(((uint64_t)sw << 21) / w);
+    plan->dy = (uint32_t)(((uint64_t)sh << 21) / h);
+    return true;
 }
 
 static inline int sheng_dp_ubwc_covers(uint32_t total_bytes, uint32_t pixel_offset,
@@ -1570,16 +1633,23 @@ static inline size_t sheng_dp_format_status(char *out, size_t cap,
     }
 
     if (pos + 1u < cap) {
+        static const char depths[8][9] = {"-", "16", "20", "16/20", "24", "16/24", "20/24", "16/20/24"};
         n = snprintf(out + pos, cap - pos,
-                     "edid ok=%u bytes=%u mfg=%s prod=%#x size=%ux%ucm name=\"%s\" audio=%u(%uch) modes=%u\n",
+                     "edid ok=%u bytes=%u mfg=%s prod=%#x size=%ux%ucm name=\"%s\" audio=%u(%uch) modes=%u%s%s\n",
                      s->edid.valid, s->edid_bytes,
                      s->edid.mfg[0] ? s->edid.mfg : "-",
                      s->edid.product_id, s->edid.width_cm, s->edid.height_cm,
                      s->edid.name, s->edid.audio_supported, s->edid.audio_max_ch,
-                     s->edid.mode_count);
+                     s->edid.mode_count, s->edid.audio_supported ? " lpcm2x48k=" : "",
+                     s->edid.audio_supported ? depths[s->edid.lpcm_stereo_48k_depths & 7u] : "");
         if (n > 0) pos = ((size_t)n < cap - pos) ? pos + (size_t)n : cap - 1u;
     }
 
+    // Keep this separate from the current sink's EDID, before the variable-length modes.
+    if (s->audio_boot_amdb && pos + 1u < cap) {
+        n = snprintf(out + pos, cap - pos, "dp-audio boot-amdb=%s\n", s->audio_boot_amdb);
+        if (n > 0) pos = ((size_t)n < cap - pos) ? pos + (size_t)n : cap - 1u;
+    }
     for (unsigned i = 0; i < s->edid.mode_count && pos + 1u < cap; ++i) {
         const struct ShengDpTiming *m = &s->edid.modes[i];
         n = snprintf(out + pos, cap - pos,

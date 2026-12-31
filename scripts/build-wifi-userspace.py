@@ -17,6 +17,7 @@ import tempfile
 import urllib.request
 
 root = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(root / "scripts"))
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("output", type=Path)
 parser.add_argument("target", choices=("ios27", "macos27"))
@@ -87,11 +88,19 @@ if join:
     (out / 'firmware' / 'join.txt').write_bytes(Path(join).read_bytes())
 macos = args.target == "macos27"
 supplicant_target = "macos" if macos else "ios"
-subprocess.run([sys.executable, component / "tools/build-supplicant.py", "--target", supplicant_target], check=True)
 for name in ("bin", "etc/wifi", "daemons"):
     (out / name).mkdir(parents=True, exist_ok=True)
 binary = out / "bin/unixnu-wpa_supplicant"
-shutil.copy2(component / f"out/wpa-{supplicant_target}/bin/wpa_supplicant", binary)
+with tempfile.TemporaryDirectory(prefix="sheng-join-", dir=out) as staging:
+    builder = component
+    if macos:
+        from sheng_wifi_join import stage_supplicant
+        builder = Path(staging)
+        stage_supplicant(component, builder, enterprise=True)
+    subprocess.run([sys.executable, builder / "tools/build-supplicant.py", "--target", supplicant_target], check=True)
+    product = builder / f"out/wpa-{supplicant_target}"
+    shutil.copy2(product / "bin/wpa_supplicant", binary)
+    supplicant = json.loads((product / "report.json").read_text())
 binary.chmod(0o755)
 entitlements = out / "entitlements.plist"
 # iOS puts a daemon without this entitlement in a container; macOS has no containers for root daemons.
@@ -109,12 +118,18 @@ job = {"Label": "org.unixnu.wifi.supplicant", "ProgramArguments": [
     "-c/private/var/ngpu/etc/wifi/wpa_supplicant.conf", "-q", "-s"],
     "RunAtLoad": True, "KeepAlive": True, "ThrottleInterval": 3, "UserName": "root",
     "Umask": 0o77, "ProcessType": "Interactive"}
-# -s: warnings and errors go to syslog, so logd keeps them in its bounded store; no log file grows on Data.
+# The adapter's warning strings can name a peer. Keep the iOS profile
+# intact. On macOS use the board's typed counters for local diagnostics.
+if macos:
+    job['ProgramArguments'].remove('-s')
+    job.update(StandardOutPath='/dev/null', StandardErrorPath='/dev/null')
 (out / "daemons/org.unixnu.wifi.supplicant.plist").write_bytes(plistlib.dumps(job))
 files = [path for name in ("bin", "etc/wifi", "daemons", "firmware") for path in sorted((out / name).rglob("*")) if path.is_file()]
 (out / "report.json").write_text(json.dumps({"built": True, "target": args.target,
+    "sheng_open_join": macos,
+    "sheng_external_eap_adapter": macos, "external_eap_default": False,
     "cdhash": match[1], "hardware_verified": False, "firmware_prefix": firmware_prefix,
     "daemons_prefix": "Library/LaunchDaemons" if macos else "daemons",
     "files": {str(path.relative_to(out)): hashlib.sha256(path.read_bytes()).hexdigest() for path in files},
-    "supplicant": json.loads((component / f"out/wpa-{supplicant_target}/report.json").read_text())}, indent=2) + "\n")
+    "supplicant": supplicant}, indent=2) + "\n")
 print(f"staged signed native Wi-Fi service: {out}; CDHash {match[1]}")

@@ -334,6 +334,17 @@ static void test_row(void)
 
 int main(void)
 {
+    ShengPanelActivity a = {0, 0, 0, 0};
+    CHECK(sheng_panel_idle_target(&a, 100u, 1, 0, 0, 0, 0) == 120u);
+    CHECK(sheng_panel_idle_target(&a, 5099u, 1, 0, 0, 0, 0) == 120u);
+    CHECK(sheng_panel_idle_target(&a, 5100u, 1, 0, 0, 0, 0) == 60u);
+    CHECK(sheng_panel_idle_target(&a, 5101u, 2, 0, 0, 0, 0) == 120u);
+    CHECK(sheng_panel_idle_target(&a, 11000u, 2, 1, 0, 0, 0) == 120u);
+    CHECK(sheng_panel_idle_target(&a, 17000u, 2, 1, 1, 0, 0) == 120u);
+    CHECK(sheng_panel_idle_target(&a, 23000u, 2, 1, 0, 1, 0) == 120u);
+    CHECK(sheng_panel_idle_target(&a, 29000u, 2, 1, 0, 0, 1) == 120u);
+    CHECK(sheng_panel_idle_target(&a, 34999u, 2, 1, 0, 0, 0) == 60u);
+    CHECK(sheng_panel_idle_target(&a, 1000u, 2, 1, 0, 0, 0) == 120u);
     test_stock_numbers();
     test_switch(196, 1);
     test_switch(140, 2);

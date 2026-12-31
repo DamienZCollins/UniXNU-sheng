@@ -74,6 +74,13 @@ static void the_millisecond_count_may_wrap(void)
 
 int main(void)
 {
+    for (unsigned state=0;state<16;++state) {
+        struct kb_link l = {state&1u,(state>>1)&1u,0,0};
+        for (unsigned cycle=0;cycle<3;++cycle) {
+            CHECK(kb_link_accepts_input(&l, state&4u, cycle, state&8u) == (state==1u && !cycle));
+        }
+    }
+    CHECK(!kb_link_accepts_input(NULL,0,0,0));
     a_cover_that_is_off_only_attaches();
     a_cover_that_leaves_detaches();
     a_link_that_drops_and_returns_resumes();

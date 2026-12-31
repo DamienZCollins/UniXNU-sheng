@@ -85,6 +85,7 @@ typedef struct {
     uint8_t keyboard_tries;
     uint32_t keyboard_sets;
     int32_t keyboard_result;
+    ShengBattmgrTimeouts late_keyboard;
     /* Opt-in hardware bypass charge limit (0 disabled/default, 60..95 %) via OP_BOARD_SET 0x70 (XM_PROP_SMART_CHG). */
     uint8_t charge_limit_pct;
     uint8_t charge_suspended_by_us;   /* 1 when smart_chg is active and read-back != 0 */
@@ -145,6 +146,11 @@ enum {BmAcDebounceStable = 0, BmAcDebouncePending = 1};
 enum {BmIgnored = 0, BmAnswer = 1, BmCycleDone = 2, BmNotified = 3, BmEnabled = 4};
 
 void sheng_battmgr_init(ShengBattmgr *b);
+/* The ADSP reports centidegrees and a fixed out-of-range sentinel when unavailable. */
+static inline int sheng_battmgr_temperature_valid(int32_t centi)
+{
+    return centi >= -4000 && centi <= 9000;
+}
 /* Queue the latest cover state. Calls are serialized by the battery work loop. */
 void sheng_battmgr_keyboard(ShengBattmgr *b, int attached);
 /* Configure opt-in hardware bypass charge limit: 0 disables (two-stage clear on 0x70); 60..95 enables. */
@@ -161,8 +167,8 @@ int sheng_battmgr_busy(const ShengBattmgr *b);
 uint32_t sheng_battmgr_enable_request(uint8_t out[SHENG_BATTMGR_ENABLE_BYTES]);
 /* Starts a refresh cycle (no effect while one runs: it is remembered and runs after). slow: also the fields that hardly change. */
 void sheng_battmgr_refresh(ShengBattmgr *b, int slow);
-/* The next request: the latest keyboard state, charge-limit suspend write, a due input current limit, or the running cycle's next
- * field; 0 when nothing is to be sent now (one in flight, or nothing due). */
+/* Pending writes precede reads. Keep thermal requests ahead of cover retries.
+ * Returns 0 when one request is in flight or nothing is due. */
 uint32_t sheng_battmgr_next(ShengBattmgr *b, uint8_t out[SHENG_BATTMGR_REQUEST_BYTES]);
 /* The owner's request timer ran out: the field is skipped (a limit set counts as tried). */
 void sheng_battmgr_timeout(ShengBattmgr *b);

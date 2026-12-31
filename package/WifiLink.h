@@ -50,7 +50,7 @@ static inline uint32_t sheng_wifi_channel_number(uint32_t mhz)
 {
     if (mhz >= 5955 && mhz <= 7115) return (mhz - 5950) / 5;
     if (mhz == 5935) return 2;
-    if (mhz >= 4900) return (mhz - 5000) / 5;
+    if (mhz >= 5005 && mhz < 5925) return (mhz - 5000) / 5;
     if (mhz == 2484) return 14;
     if (mhz >= 2412 && mhz <= 2472) return (mhz - 2407) / 5;
     return 0;
@@ -88,6 +88,50 @@ static inline size_t sheng_wifi_supported_frequencies(const uint16_t **out)
     };
     if (out) *out = freqs;
     return sizeof(freqs) / sizeof(freqs[0]);
+}
+
+// 26C5035r CHANNELS_INFO (GET 207). The parallel arrays share the order
+// of GET 27 and 254. These are wire offsets, not the module's channel IDs.
+struct sheng_wifi_channel_info {
+    uint32_t version, reserved[2];
+    uint16_t count, spec[400];
+    uint8_t channel[400], indoor[400], dfs[400], passive[400], width40[400], width80[400];
+    uint8_t reserved2[0x12d0 - 0xc8e];
+    uint32_t bitmap[400];
+    uint8_t tail[0x2720 - 0x1910];
+};
+
+// Only publish usable 20 MHz primaries of the two bands the board scans.
+// The firmware remains the regulatory authority, including on DFS channels.
+static inline uint32_t sheng_wifi_primary_flags(const struct nw_wifi_channel *c)
+{
+    if (c->flags & (NW_CHAN_DISABLED | NW_CHAN_NO_20MHZ)) return 0;
+    const uint32_t f = c->freq_mhz;
+    if (c->band == NW_BAND_2GHZ) {
+        if (f != 2484 && (f < 2412 || f > 2472 || (f - 2412) % 5)) return 0;
+    } else if (c->band == NW_BAND_5GHZ) {
+        if (f < 5005 || f >= 5925 || f % 5) return 0;
+    } else return 0;
+    return sheng_wifi_channel_flags(f, NW_BW_20) |
+           ((c->flags & (NW_CHAN_NO_IR | NW_CHAN_RADAR)) ? 0u : SHENG_APPLE80211_C_FLAG_ACTIVE);
+}
+
+static inline void sheng_wifi_channel_info_append(struct sheng_wifi_channel_info *info,
+                                                  const struct nw_wifi_channel *c, uint32_t flags)
+{
+    if (!flags || info->count >= 400) return;
+    const uint16_t i = info->count++;
+    const uint8_t channel = (uint8_t)sheng_wifi_channel_number(c->freq_mhz);
+    const int five = c->band == NW_BAND_5GHZ;
+    info->spec[i] = (uint16_t)((five ? 0xd000u : 0x1000u) | channel);
+    info->channel[i] = channel;
+    info->indoor[i] = !!(c->flags & NW_CHAN_INDOOR);
+    info->dfs[i] = !!(c->flags & NW_CHAN_RADAR);
+    info->passive[i] = !(flags & SHENG_APPLE80211_C_FLAG_ACTIVE);
+    const unsigned no40 = NW_CHAN_NO_HT40P | NW_CHAN_NO_HT40M;
+    info->width40[i] = (c->flags & no40) != no40 && channel != (five ? 165u : 14u);
+    info->width80[i] = five && info->width40[i] && !(c->flags & NW_CHAN_NO_80MHZ);
+    info->bitmap[i] = flags;
 }
 
 #endif

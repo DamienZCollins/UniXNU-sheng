@@ -46,6 +46,9 @@ void testConfigClamps() {
     auto cHigh = sheng_gpu_dcvs_make_config(99, 99, 99999, true, 200, 99);
     CHECK(cHigh.floor == SHENG_GPU_TOP && cHigh.active_floor == SHENG_GPU_TOP && cHigh.idle_ns == 5000000000ull);
     CHECK(cHigh.max_mc == 105000 && cHigh.hyst_mc == 5000);
+    sheng_gpu_dcvs_set_cpuss_thermal_cap(&cHigh, true);
+    auto cap = sheng_gpu_dcvs_effective_config(&cHigh, SHENG_GPU_PM_AUTO, false, 1);
+    CHECK(cap.max_level == 6 && cap.floor == 6 && cap.active_floor == 6);
 }
 
 void testImmediateTopAndStepRamp() {
@@ -203,12 +206,12 @@ void testThermalHeadroomAndCoolingHysteresis() {
     d = sheng_gpu_dcvs_decide(&cfg, &in, &st);
     CHECK(d.want == 8 && !d.cooling_sample && !d.warm_capped && !st.cooling);
 
-    // THERMAL_NONE clears cooling safely without UB
+    // A missing reading cannot demonstrate recovery from a hard cooldown.
     st.cooling = true;
     in.gpu_mc = SHENG_GPU_THERMAL_NONE;
     d = sheng_gpu_dcvs_decide(&cfg, &in, &st);
-    CHECK(d.want == 8 && !st.cooling && !d.cooling_sample && !d.warm_capped);
-    CHECK(sheng_gpu_dcvs_eligible(&cfg, st.cooling, SHENG_GPU_THERMAL_NONE, 3));
+    CHECK(d.want == 3 && st.cooling && d.cooling_sample && !d.warm_capped);
+    CHECK(!sheng_gpu_dcvs_eligible(&cfg, st.cooling, SHENG_GPU_THERMAL_NONE, 3));
     CHECK(!sheng_gpu_dcvs_eligible(&cfg, st.cooling, SHENG_GPU_THERMAL_NONE, 8));
 
     // Runtime effective config (thermal_floor=1): warm band still floors at L4, hard cooldown drops to L1
@@ -218,9 +221,22 @@ void testThermalHeadroomAndCoolingHysteresis() {
     in.gpu_mc = 94600;
     d = sheng_gpu_dcvs_decide(&cfgLowFloor, &in, &st);
     CHECK(d.want == 4 && d.warm_capped && !d.cooling_sample && !st.cooling);
+    in.touch_active = true;
+    in.gpu_mc = SHENG_GPU_THERMAL_NONE;
+    d = sheng_gpu_dcvs_decide(&cfgLowFloor, &in, &st);
+    CHECK(d.want == 4 && d.warm_capped && st.warm_cap == 4);
+    in.gpu_mc = 94000;
+    d = sheng_gpu_dcvs_decide(&cfgLowFloor, &in, &st);
+    CHECK(d.want == 4 && d.warm_capped && st.warm_cap == 4);
     in.gpu_mc = 95000;
     d = sheng_gpu_dcvs_decide(&cfgLowFloor, &in, &st);
     CHECK(d.want == 1 && d.cooling_sample && st.cooling);
+    in.gpu_mc = SHENG_GPU_THERMAL_NONE;
+    d = sheng_gpu_dcvs_decide(&cfgLowFloor, &in, &st);
+    CHECK(d.want == 1 && d.cooling_sample && st.cooling);
+    in.gpu_mc = 90000;
+    d = sheng_gpu_dcvs_decide(&cfgLowFloor, &in, &st);
+    CHECK(d.want == 8 && !st.cooling);
 }
 
 void testBrightSaveDesktopFloor() {

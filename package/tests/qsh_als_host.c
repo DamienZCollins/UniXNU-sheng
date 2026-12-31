@@ -7,6 +7,7 @@
 #include "QcomQrtr.h"
 #include "QcomQshAls.h"
 #include "ShengAlsHidCore.h"
+#include "ShengOrientation.h"
 
 static unsigned gChecks;
 #define CHECK(v) do { \
@@ -34,6 +35,9 @@ static int32_t gLastBlNits;
 static int gHidActive;
 static unsigned gHidReports;
 static uint32_t gLastHidMlux;
+static unsigned gOrientationKicks;
+static int gRejectSend;
+void sheng_orientation_wake(void) { ++gOrientationKicks; }
 
 int sheng_als_hid_active(void) { return gHidActive; }
 
@@ -63,6 +67,7 @@ void sheng_backlight_set_als(int32_t nits_16_16)
 static int mock_qrtr_send(void *ctx, const uint8_t *pkt, uint32_t len)
 {
     (void)ctx;
+    if (gRejectSend) return -1;
     CHECK(len <= sizeof gLastTx);
     memcpy(gLastTx, pkt, len);
     gLastTxLen = len;
@@ -541,6 +546,185 @@ static void test_als_hid_core(void)
     CHECK(strcmp(u0, u2) != 0);
 }
 
+static size_t accel_packet(uint8_t *pb, size_t cap, QshSuid src, float x, float y, float z, int packed)
+{
+    const uint32_t axes[] = {f32_bits(x), f32_bits(y), f32_bits(z)};
+    uint8_t data[32];
+    qshpb_writer w;
+    qshpb_writer_init(&w, data, sizeof(data));
+    if (packed) {
+        uint8_t values[12];
+        for (unsigned i = 0; i < 3u; ++i) wr32(values + 4u * i, axes[i]);
+        qshpb_put_bytes(&w, 1u, values, sizeof(values));
+    } else {
+        for (unsigned i = 0; i < 3u; ++i) qshpb_put_fixed32(&w, 1u, axes[i]);
+    }
+    const size_t n = w.pos;
+    CHECK(w.err == QSHPB_OK);
+    qshpb_writer_init(&w, pb, cap);
+    size_t sub = 0;
+    qshpb_submsg_begin(&w, 1u, &sub);
+    qshpb_put_fixed64(&w, 1u, src.low);
+    qshpb_put_fixed64(&w, 2u, src.high);
+    qshpb_submsg_end(&w, sub);
+    qshpb_submsg_begin(&w, 2u, &sub);
+    qshpb_put_fixed32(&w, 1u, QSH_MSGID_STD_SENSOR_EVENT);
+    qshpb_put_bytes(&w, 3u, data, n);
+    qshpb_submsg_end(&w, sub);
+    CHECK(w.err == QSHPB_OK);
+    return w.pos;
+}
+
+static void test_ambient_tone(void)
+{
+    const QshSuid acc = {0xc1u, 0x1001u}, als = {0xc1u, 0x1002u}, cct = {0xc1u, 0x1003u};
+    uint8_t pb[224];
+    gNowMs = 30000u;
+    gBootAls = 2u;
+    gTxCount = gHidReports = gOrientationKicks = 0;
+    qcom_qrtr_init(&gQrtr, 1u, mock_qrtr_send, NULL);
+    sheng_als_attach();
+    feed_ctrl(QCOM_QRTR_NEW_SERVER, QSH_SNS_CLIENT_SVC_ID, 1u, 5u, 0x10u);
+    CHECK(!sheng_ambient_request(1u) && !sheng_ambient_request(3u));
+    CHECK(gTxCount == 1u && !gOrientationKicks && sheng_ambient_warmth(23u) == 23u);
+    CHECK(sheng_ambient_request(2u) && sheng_rotation_request(SHENG_ROTATION_SUBSCRIBE));
+    CHECK(gTxCount == 1u && sheng_orientation_service() && gTxCount == 3u);
+    size_t n = build_suid_event_pb(pb, sizeof pb, "ambient_light", als);
+    n += build_suid_event_pb(pb + n, sizeof pb - n, "accel", acc);
+    n += build_suid_event_pb(pb + n, sizeof pb - n, "cct_front", cct);
+    feed_ind_pb(5u, 0x10u, pb, n);
+    CHECK(gTxCount == 6u && decode_last_tx_msgid() == QSH_MSGID_STD_ON_CHANGE_CFG);
+    n = build_als_event_pb(pb, sizeof pb, cct, f32_bits(3500.0f), 1);
+    feed_ind_pb(5u, 0x10u, pb, n);
+    CHECK(!sheng_ambient_kelvin() && !gHidReports); /* exposure not known */
+    for (unsigned i = 0; i < 5u; ++i) {
+        n = build_als_event_pb(pb, sizeof pb, cct, f32_bits(3550.0f), i & 1u);
+        n += accel_packet(pb + n, sizeof pb - n, acc, -9.8f, 0.0f, 0.0f, 1);
+        n += build_als_event_pb(pb + n, sizeof pb - n, als, f32_bits(100.0f), 1);
+        feed_ind_pb(5u, 0x10u, pb, n);
+        gNowMs += 100u;
+    }
+    CHECK(gHidReports == 5u && gLastHidMlux == 100000u);
+    CHECK(sheng_orientation_read() == 180u && sheng_ambient_kelvin() == 3500u && sheng_ambient_warmth(23u) == 50u);
+    n = build_als_event_pb(pb, sizeof pb, cct, f32_bits(5500.0f), 0);
+    feed_ind_pb(5u, 0x10u, pb, n);
+    CHECK(sheng_ambient_kelvin() == 4000u);
+    n = build_als_event_pb(pb, sizeof pb, als, f32_bits(0.5f), 1);
+    feed_ind_pb(5u, 0x10u, pb, n);
+    CHECK(!sheng_ambient_kelvin() && sheng_ambient_warmth(23u) == 23u);
+    n = build_als_event_pb(pb, sizeof pb, als, f32_bits(80000.0f), 1);
+    feed_ind_pb(5u, 0x10u, pb, n);
+    CHECK(!sheng_ambient_kelvin());
+    n = build_als_event_pb(pb, sizeof pb, als, f32_bits(80.0f), 1);
+    n += build_als_event_pb(pb + n, sizeof pb - n, cct, 0x7f800000u, 1);
+    feed_ind_pb(5u, 0x10u, pb, n);
+    CHECK(!sheng_ambient_kelvin() && gLastHidMlux == 80000u);
+    n = build_als_event_pb(pb, sizeof pb, cct, f32_bits(1800.0f), 1);
+    feed_ind_pb(5u, 0x10u, pb, n);
+    CHECK(sheng_ambient_warmth(23u) == 65u);
+    CHECK(sheng_ambient_request(0u) && !sheng_ambient_request(1u)); /* manual wins */
+    CHECK(sheng_ambient_warmth(23u) == 23u);
+    CHECK(sheng_orientation_service() && gTxCount == 7u && decode_last_tx_msgid() == QSH_MSGID_CLIENT_DISABLE_REQ);
+    CHECK(sheng_orientation_read() == 180u);
+    CHECK(sheng_rotation_request(0u) && !sheng_orientation_service() && gTxCount == 8u);
+    CHECK(sheng_ambient_request(2u) && sheng_orientation_service());
+    n = build_suid_event_pb(pb, sizeof pb, "cct_front", cct);
+    feed_ind_pb(5u, 0x10u, pb, n);
+    n = build_als_event_pb(pb, sizeof pb, cct, f32_bits(7000.0f), 1);
+    feed_ind_pb(5u, 0x10u, pb, n);
+    CHECK(sheng_ambient_warmth(23u) == 0u);
+    gNowMs += 4100u;
+    CHECK(!sheng_ambient_kelvin() && !sheng_orientation_service() && gTxCount == 11u);
+    CHECK(sheng_ambient_warmth(23u) == 23u);
+}
+
+static void test_orientation(void)
+{
+    const QshSuid acc = {0x731u, 0x723u}, als = {0x731u, 0x725u};
+    uint8_t pb[224];
+    size_t n;
+    gNowMs = 10000u;
+    gTxCount = gOrientationKicks = 0;
+    gBootAls = 0;
+    sheng_als_attach();
+    CHECK(!sheng_rotation_request(SHENG_ROTATION_SUBSCRIBE));
+    gBootAls = 2;
+    qcom_qrtr_init(&gQrtr, 1u, mock_qrtr_send, NULL);
+    sheng_als_attach();
+    feed_ctrl(QCOM_QRTR_NEW_SERVER, QSH_SNS_CLIENT_SVC_ID, 1u, 5u, 0x10u);
+    CHECK(gTxCount == 1u && !gOrientationKicks && !sheng_orientation_service());
+    CHECK(!sheng_rotation_request(359u) && !sheng_rotation_request(2048u));
+    CHECK(!sheng_rotation_command_valid(UINT64_C(1) << 32));
+    CHECK(sheng_rotation_request(270u) && !sheng_touch_rotation() && sheng_display_rotation() == 270u);
+    CHECK(gTxCount == 1u && !gOrientationKicks);
+    CHECK(sheng_rotation_request(SHENG_ROTATION_SUBSCRIBE | 270u));
+    CHECK(gTxCount == 1u && gOrientationKicks == 1u); /* no sends on the caller thread */
+    CHECK(sheng_orientation_service() && gTxCount == 2u && decode_last_tx_msgid() == QSH_MSGID_SUID_REQ);
+    n = build_suid_event_pb(pb, sizeof pb, "ambient_light", als);
+    n += build_suid_event_pb(pb + n, sizeof pb - n, "accel", acc);
+    feed_ind_pb(5u, 0x11u, pb, n); /* stale endpoint */
+    CHECK(gTxCount == 2u);
+    feed_ind_pb(5u, 0x10u, pb, n);
+    CHECK(gTxCount == 4u && decode_last_tx_msgid() == QSH_MSGID_STD_SENSOR_CFG);
+    feed_ind_pb(5u, 0x10u, pb, n);
+    CHECK(gTxCount == 4u); /* no duplicate subscription */
+
+    const uint32_t before = gHidReports;
+    for (unsigned i = 0; i < 5u; ++i) {
+        n = accel_packet(pb, sizeof pb, acc, 0.0f, 1.0f, 0.0f, i & 1u);
+        n += build_als_event_pb(pb + n, sizeof pb - n, als, f32_bits(123.5f), 1);
+        feed_ind_pb(5u, 0x10u, pb, n);
+        CHECK(gHidReports == before + i + 1u && gLastHidMlux == 123500u);
+        CHECK(sheng_orientation_read() == (i == 4u ? 90u : SHENG_ROTATION_UNKNOWN));
+        gNowMs += 100u;
+    }
+    CHECK(sheng_rotation_request(SHENG_ROTATION_SUBSCRIBE | SHENG_ROTATION_COMPENSATE | 90u));
+    CHECK(sheng_touch_rotation() == 90u && sheng_display_rotation() == 90u);
+    CHECK(gOrientationKicks == 1u && sheng_orientation_service() && gTxCount == 4u);
+    gNowMs += 700u;
+    CHECK(sheng_orientation_read() == SHENG_ROTATION_UNKNOWN);
+
+    sheng_als_notify_display(0);
+    gRejectSend = 1;
+    CHECK(sheng_orientation_service() && gTxCount == 4u);
+    gRejectSend = 0;
+    CHECK(!sheng_orientation_service() && gTxCount == 5u && decode_last_tx_msgid() == QSH_MSGID_CLIENT_DISABLE_REQ);
+    sheng_als_notify_display(1);
+    CHECK(sheng_orientation_service() && gTxCount == 6u && decode_last_tx_msgid() == QSH_MSGID_SUID_REQ);
+    sheng_als_link_down();
+    CHECK(sheng_orientation_service() && gTxCount == 6u);
+    feed_ctrl(QCOM_QRTR_NEW_SERVER, QSH_SNS_CLIENT_SVC_ID, 1u, 5u, 0x10u);
+    CHECK(gTxCount == 8u); /* reissue both lookups */
+    n = build_suid_event_pb(pb, sizeof pb, "accel", acc);
+    feed_ind_pb(5u, 0x10u, pb, n);
+    CHECK(gTxCount == 9u && decode_last_tx_msgid() == QSH_MSGID_STD_SENSOR_CFG);
+    gNowMs += 3100u;
+    CHECK(sheng_orientation_service() && gTxCount == 11u); /* silent stream, disable and rediscover */
+    feed_ind_pb(5u, 0x10u, pb, n);
+    gNowMs += 1000u;
+    CHECK(!sheng_touch_rotation() && !sheng_orientation_service() && gTxCount == 13u);
+    CHECK(decode_last_tx_msgid() == QSH_MSGID_CLIENT_DISABLE_REQ);
+    CHECK(!sheng_orientation_service() && gTxCount == 13u);
+    CHECK(sheng_rotation_request(0u) && !sheng_display_rotation());
+
+    const float cases[][3] = {{9.8f,0,0}, {0,1,0}, {-1,0,0}, {0,-9.8f,0}, {0,0,1}, {6.8f,7.0f,0}, {0,35.0f,0}};
+    ShengOrientationFilter filter = {0};
+    for (unsigned i = 0; i < sizeof cases / sizeof cases[0]; ++i) {
+        const uint32_t bits[] = {f32_bits(cases[i][0]),f32_bits(cases[i][1]),f32_bits(cases[i][2])};
+        uint32_t angle = 0;
+        for (unsigned j = 0; j < 12u; ++j)
+            angle = sheng_orientation_sample(&filter, bits, 3u, gNowMs += 100u);
+        CHECK(angle == (i < 4u ? i * 90u : SHENG_ROTATION_UNKNOWN));
+    }
+    uint32_t invalid[] = {0x7fc00001u, f32_bits(1.0f), 0};
+    CHECK(sheng_orientation_sample(&filter, invalid, 3u, gNowMs) == SHENG_ROTATION_UNKNOWN);
+    CHECK(sheng_orientation_sample(&filter, invalid, 2u, gNowMs) == SHENG_ROTATION_UNKNOWN);
+    invalid[0] = 0;
+    for (unsigned j = 0; j < 10u; ++j)
+        CHECK(sheng_orientation_sample(&filter, invalid, 3u, gNowMs) == SHENG_ROTATION_UNKNOWN);
+    CHECK(sheng_orientation_sample(&filter, invalid, 3u, gNowMs + 2000u) == SHENG_ROTATION_UNKNOWN);
+}
+
 int main(void)
 {
     test_pb_edge_cases();
@@ -548,6 +732,8 @@ int main(void)
     test_controller_behavior();
     test_lifecycle();
     test_als_hid_core();
+    test_orientation();
+    test_ambient_tone();
     printf("PASS qsh_als: %u checks\n", gChecks);
     return 0;
 }

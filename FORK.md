@@ -2,7 +2,7 @@
 
 这里只维护已安装 macOS 27.3（26C5035r）的小米平板 6S Pro 12.4，代号 `sheng`。日常只选 **Boot**。首次安装、多系统和其他内存型号不在这个分支的构建范围内。
 
-[建议开发顺序与验收条件](reports/8gb-development-order.md) · [变更记录](CHANGELOG.md) · [历史 PR 与 issue 审查](reports/upstream-review-20261231.md) · [上游项目](https://github.com/UniXNU/UniXNU-sheng)
+[建议开发顺序与验收条件](reports/8gb-development-order.md) · [本轮验证范围](reports/sheng-8gb-maintenance-validation.md) · [变更记录](CHANGELOG.md) · [历史 PR 与 issue 审查](reports/upstream-review-20261231.md) · [上游项目](https://github.com/UniXNU/UniXNU-sheng)
 
 ## 与上游的差异
 
@@ -22,16 +22,20 @@
 | [原始成功构建 `2a3fb9c`](https://github.com/DamienZCollins/UniXNU-sheng/actions/runs/52713372406) | v1.1.2、14 项板级适配、Wi-Fi 扫描修正、[蓝牙驱动 #12](https://github.com/UniXNU/QcaBluetooth/pull/12)、提前准备指纹固件。旧参数为 `aks-keybag=0`，未传 `aks-sls`。 | 8 GB 构建成功。Sheng Desk 单独打包。 |
 | RC1 | 复用上行的内核和固件，以 `6e91b2f` 的参数重打包，移除初始化菜单。 | 一次临时启动到桌面。 |
 | `d1648bd` | 保留 RC1 的启动参数，合入接口温度缺样保护、Sheng Power、充电诊断和帧日志解析修正。 | 主机测试。 |
-| 当前维护源码 | 加固睡眠取消、限流回包、过期数据和 Wi-Fi 扫描，增加内核版本标识、构建记录和槽位只读检查。 | 主机测试。驱动改动需要重新编译内核，复现 RC1 不会带入新代码。 |
+| `14c2eed` | 加固睡眠取消、限流回包、过期数据和 Wi-Fi 扫描，增加内核版本标识、构建记录和槽位只读检查。 | 主机测试。 |
+| 本轮维护源码 | 接入开放网切换修复、M80p 触控笔试验、旋转与色温、外接显示回退、录放分离、相机、底层热保护、Apple 服务分层诊断和 A/B 一次性修复。 | 主机模拟与历史输入核对。新代码尚未完整编译或实机验收。复现 RC1 不会带入新驱动。 |
 
-14 项适配分为外接显示与面板（#247、#301、#302、#316、#332、#371、#380）、按键和无线（#260、#280、#333、#373）、温度读数和构建稳定性（#319、#324、#327）。[整合说明](reports/8gb-macos-integration.md)列出各项来源和移植范围。当前配置固定 120 Hz。#301 的切换线程要求同时配置 `panel-hz` 和 `vsync=60`，默认不启动。桌面合成帧率需单独测量。
+早期 14 项适配分为外接显示与面板（#247、#301、#302、#316、#332、#371、#380）、按键和无线（#260、#280、#333、#373）、温度读数和构建稳定性（#319、#324、#327）。[原整合说明](reports/8gb-macos-integration.md)列出当时的来源和范围。现在默认仍为 120 Hz 和四层合成。新增 `panel-auto=1` 可选择 60/120 Hz 动态节拍。真实面板状态与桌面新画面速率需分开验收。
 
-相对上游 v1.1.2，设备子模块只有 `drivers/QcaBluetooth` 改变。UniXNU、NativeMetal、UEFI、SM8550 和其余设备驱动沿用上游固定版本。维护分支已恢复上游的 AKS 选项，`board.toml` 保留的差异是矩形屏幕的显示描述。
+相对上游 v1.1.2，四个设备子模块变更为 `QcaBluetooth ce1e365`、`QcomDwc3 2727fde`、`ShengHidInput 49c3721`、`ShengNovatekTouch bde30ec`。UniXNU、NativeMetal、UEFI 和 SM8550 仍使用固定版本。维护构建核对七个驱动引用，另在临时目录应用经过摘要核对的板级改动。沿用上游的 AKS 启动选项与本机原始安装种子。
 
-### 两个独立工具
+### 日用工具与可选试验
 
-- [Sheng Desk](tools/sheng-desk/README.md) 提供屏幕键盘入口、限时保持唤醒和状态摘要。
-- [Sheng Power 1.1](tools/sheng-power/README.md) 显示温度、负载和电源模式。旧内核（含 `2a3fb9c` 和 RC1）缺少温度采样时间，应用隐藏电池温度并保持只读。新内核上切换模式需要有效读数、用户确认及管理员授权。切回标准模式仍是本次启动的手动选择，重启后才恢复自动策略。
+- [Sheng Desk 1.2](tools/sheng-desk/README.md) 统一菜单栏，内嵌独立的 Power 应用。可查看运行版本、存储状态、无线和笔的计数，开启桌面焦点键盘、自动旋转、环境色温或保持唤醒 20 分钟。登录和锁屏仍使用系统辅助功能键盘。
+- [Sheng Power 1.2](tools/sheng-power/README.md) 显示电池、USB-C、CPU、GPU、内存温度及热压力。旧内核缺少电池采样时间，保持只读。切回标准模式还需完整、新鲜的芯片读数，模式切换始终经过用户确认和系统授权。手动策略持续到重启。
+- [桌面工具](tools/README.md) 包含开放网络、Apple 服务、睡眠和运行文件核对，以及计算和 Linux 客机工具。普通开放网无需启用企业认证。详细记录见[无线排查](reports/sheng-open-wifi-26C5035r.md)。
+- [离线恢复与临时试验](tools/sheng-recovery/README.md) 支持十种单项选择。每种试验都从同一份已验证的新编译基础包生成，不能叠加或代替日用镜像。笔、自动降刷、DP 缩放、后摄对焦等默认未开启。
+- [视频硬编码](tools/sheng-video/README.md) 需要单独选择 `--encoder` 或工作流的 `encoder-experiment`。默认维护构建只保留解码路径。
 
 两个工具都不会随 boot 自动安装。需要应用时，在装有 Xcode 的 Mac 上从仓库根目录分别构建。
 
@@ -117,8 +121,8 @@ python3 scripts/maintenance-boot.py verify ../artifacts/source-candidate/boot-8g
 
 截至 2026-12-31，打包工作流仍为停用状态。本轮仅验证了本地逻辑。若日后恢复调度，仅使用[维护分支流程](.github/workflows/package.yml)。若出现 `init_data`、其他内存型号或系统选择，请停止并核对分支，`main` 上的通用流程没有本分支的限制。
 
-- 应用任务单独编译、自测 Desk 和 Power。归档 `sheng-apps` 只包含两个应用 ZIP，保留 7 天，不读取安装输入。
-- 未设置仓库变量 `SHENG_BOOT_RECIPIENT` 时跳过镜像任务。需要云端构建时，使用本机 [age](https://age-encryption.org/) 密钥对的单个 `age1…` **公钥**。私钥留在本地。另将指向原始 `data.dbr` 的私有、临时 HTTPS 直链保存到 Actions secret `SHENG_SEED_URL`。只在恢复步骤读取，禁止重定向，摘要不符时停止。
+- 工作流只接受手动选择。默认 `tools` 生成两个独立的临时签名应用 ZIP 及白名单纯文本 `Sheng-Tools.zip`，保留 7 天。应用任务不读取安装种子。
+- 只有 `maintenance` 和 `encoder-experiment` 请求镜像。镜像任务先校验仓库变量 `SHENG_BOOT_RECIPIENT` 的 [age](https://age-encryption.org/) 公钥，缺失或无效则在接触安装输入之前停止。私钥保留在本地。原始 `data.dbr` 的临时私有 HTTPS 直链由 Actions secret `SHENG_SEED_URL` 提供，仅在原种子恢复步骤读取，不跟随重定向，摘要不符即停止。
 - 镜像任务只上传 `sheng-8gb-encrypted`，保留 1 天。下载 GitHub 归档，提取其中的 `sheng-8gb.tar.age`，在仓库外的私有目录解密到新文件。核对 tar 内只有上述三个文件后再解包并使用独立摘要验证。任何情况下都不要上传私钥。
 
 ```bash
@@ -126,7 +130,12 @@ age -d -i "$AGE_IDENTITY" -o sheng-8gb.tar sheng-8gb.tar.age
 tar -tf sheng-8gb.tar
 ```
 
-### A/B 状态只读检查
+### A/B 启动次数与成功标记
+
+[完整操作边界](tools/sheng-slots/README.md)涵盖已安装的原始 `2a3fb9c` 和新的标准维护构建。先看成功位。成功位有效时零次重试也可正常启动。未成功且重试次数已耗尽，或槽位已标为不可启动时，工具拒绝修改。禁止用连续重启消耗剩余次数。
+
+- `slots.py` 负责只读采集、校验和演练。新内核只有独立 `slot-read` 试验才允许管理员按需读取双 GPT 状态。底层和系统盘共用控制器，超时可能中断系统盘访问。日用模式不启用。
+- 独立 Linux 恢复工具 `repair.py` 可在前置证据和两份完整启动分区备份齐全、明确授权后，仅设置匹配活动槽的成功位并核对回读。不会切槽、补满次数、改写另一槽或自动重启。此路径只通过模拟，未在本机写入或验证。
 
 优先读取已有的单次 Fastboot 文本快照。快照需要 `product`、`is-userspace`、`unlocked`、`current-slot`，以及 a、b 各自的 `slot-successful`、`slot-unbootable` 和 `slot-retry-count`。原始内容仅留在本地。
 
@@ -142,7 +151,7 @@ python3 scripts/maintenance-slots.py --snapshot ../private/slots.txt
 2. 修改任何 boot 参数前，备份原镜像、菜单和配置。涉及身份、序列号、AKS identity 时停下来单独确认。禁止初始化、软件更新、回锁和其他机型固件。
 3. 检查 `git diff --check` 和 `python3 ../UniXNU/scripts/porting-record.py check --device . --base origin/main`，运行受影响模块的测试。离线帧日志回归用 `python3 scripts/check-sheng-frame-timing.py`。
 4. 核对唯一目标、`product=sheng`、当前槽、解锁状态、电量和槽重试信息，以及候选文件的绝对路径、大小和 SHA256。任何结果异常都先停止。首次验证只用 `fastboot -s <目标设备> boot <已核验的镜像路径>`，菜单只选 Boot。
-5. 分开记录到达桌面、触控与存储、冷启动、Wi-Fi、蓝牙键盘、插拔充电、合盖再开盖、电源键唤醒、已有 Apple 账户和 WindowServer CPU。临时启动不代表冷启通过。A/B 成功标记仍待修复，避免用反复重启做压力测试。
+5. 分开记录到达桌面、触控与存储、冷启动、Wi-Fi、蓝牙键盘、插拔充电、合盖再开盖、电源键唤醒、已有 Apple 账户和 WindowServer CPU。临时启动不能证明冷启通过。本机成功标记和重试计数仍待独立核对。
 6. 在平板 macOS 终端运行 `bash scripts/maintenance-sample.sh`。它只读取摘要，测量 CPU 时丢弃首个采样，再采 15 次。记录空闲或交互场景、供电方式和时间。屏幕熄灭与系统进入睡眠分别看背光和 sleep 计数。只在本地保留原始诊断。
 7. 此流程止于临时验证。将来写入需要重新完成预检、通过真机清单、保存已验证的回退镜像并确认写入范围。不能把临时启动成功当作写入授权。
 

@@ -26,6 +26,10 @@
 #include <kern/clock.h>
 #include <kern/thread.h>
 #include <sys/errno.h>
+#include <sys/codesign.h>
+#include <sys/proc.h>
+#include <sys/ubc.h>
+#include <libkern/c++/OSBoolean.h>
 #include <sys/systm.h>
 #include <net/kpi_interface.h>
 #include <IOKit/IOUserClient.h>
@@ -46,6 +50,23 @@ static_assert(sizeof(IOEthernetController) == SHENG_ETHERNET_CONTROLLER_SIZE, "I
 static_assert(sizeof(IOEthernetInterface) == SHENG_ETHERNET_INTERFACE_SIZE, "IOEthernetInterface as the collection has it");
 
 extern kmod_info_t g_kernel_kmod_info;
+// Bind the single native enterprise SET to the calling platform task.
+// No name-only authorization and no additional administrator operations.
+extern "C" uint64_t proc_uniqueid(proc_t);
+extern "C" bool sheng_wifi_accepts_eap_record(uint64_t caller);
+extern "C" uint64_t sheng_wifi_observation_session(void);
+extern "C" void sheng_wifi_observation_complete(uint64_t session, int type, uint32_t written);
+extern "C" uint64_t sheng_wifi_eap_caller(void) {
+    proc_t proc = current_proc();
+    if (!proc || !(proc_selfcsflags() & CS_VALID) || !csproc_get_platform_binary(proc)) return 0;
+    const char *identity = cs_identity_get(proc);
+    if (!identity || strcmp(identity, "com.apple.eapolclient")) return 0;
+    OSObject *entitlement = IOUserClient::copyClientEntitlement(current_task(), "com.apple.wlan.authentication");
+    const bool eligible = entitlement == kOSBooleanTrue;
+    OSSafeReleaseNULL(entitlement);
+    return eligible ? proc_uniqueid(proc) : 0;
+}
+
 extern "C" void sheng_ethernet_static_init(void) __asm__("__GLOBAL__sub_I_ShengEthernet.cpp");
 // Result of the probe: 0 not run, 1 started, negative: the step that failed.
 extern "C" volatile int sheng_ethernet_state = 0;
@@ -330,17 +351,21 @@ public:
         return kIOReturnSuccess;
     }
     IOReturn request(IOExternalMethodArguments *args) {
+        if (!args) return kIOReturnBadArgument;
         int (*handler)(unsigned long, void *, void *, uint32_t) = isAwdl ? gAwdlKernelRequest : gWifiKernelRequest;
         if (!handler) return ENXIO;
         uint8_t *input = static_cast<uint8_t *>(IOMallocData(kInputSize));
         if (!input) return kIOReturnNoMemory;
         IOReturn result = kIOReturnBadArgument;
-        bool have = false;
+        bool have = false, clearInput = true;
         if (IOMemoryDescriptor *in = args->structureInputDescriptor) {
             // The caller's pages are wired for the copy (readBytes of an unprepared descriptor panics).
             if (in->getLength() == kInputSize && in->prepare() == kIOReturnSuccess) {
                 have = in->readBytes(0, input, kInputSize) == kInputSize;
-                in->complete();
+                if (in->complete() != kIOReturnSuccess) {
+                    have = false;
+                    result = kIOReturnVMError;
+                }
             }
         } else if (args->structureInput && args->structureInputSize == kInputSize) {
             memcpy(input, args->structureInput, kInputSize); have = true;
@@ -349,6 +374,7 @@ public:
             uint32_t code, sent, length;
             memcpy(&code, input, 4); memcpy(&sent, input + 4, 4); memcpy(&length, input + kRequestAt + 24, 4);
             const bool set = code == SHENG_SIOCSA80211;
+            clearInput = code != SHENG_SIOCGA80211;
             // The request's own length field is not filled. A set's payload has the length sent in front of it; a get with a
             // caller buffer passes sent = req_len (1..kDataMax, including <= 4 B buffers like 3 B COUNTRY_CODE and 4 B
             // CONNECTION_ID) and room = req_len, while a scalar req_val get leaves sent = 0 and room = 4.
@@ -360,11 +386,18 @@ public:
                 memcpy(input + kRequestAt + 24, &length, 4);
             }
             if ((set || code == SHENG_SIOCGA80211) && length <= kDataMax && sent <= kDataMax) {
-                if (set && !administrator) result = kIOReturnNotPrivileged;
+                int32_t reqType = 0;
+                memcpy(&reqType, input + kRequestAt + 16, 4);
+                const bool eapRecord = set && !isAwdl && reqType == 3 && length == 148u;
+                if (set && !isAwdl && (reqType == 20 || reqType == 3) && sent != length)
+                    result = kIOReturnBadArgument;
+                else if (set && !administrator && (!eapRecord || !sheng_wifi_accepts_eap_record(sheng_wifi_eap_caller())))
+                    result = kIOReturnNotPrivileged;
                 else {
+                    const uint32_t capacity = length;
+                    const uint64_t session = !isAwdl && !set && (reqType==1 || reqType==2 || reqType==9)
+                                               ? sheng_wifi_observation_session() : 0;
                     if (sent < length) memset(input + kDataAt + sent, 0, length - sent);   // what the caller did not send is zero
-                    int32_t reqType = 0;
-                    memcpy(&reqType, input + kRequestAt + 16, 4);
                     // When boot-arg awdl=1 is active, en0 advertises APPLE80211_CAP_AWDL (bit 32) and
                     // answers VIRTUAL_IF_CREATE/DELETE so wifip2pd discovers the pre-attached awdl0
                     // interface without modifying WifiNet.cpp or affecting awdl=0 boots.
@@ -398,22 +431,29 @@ public:
                         if (length > kDataMax) length = kDataMax;
                         const void *from = length ? static_cast<const void *>(input + kDataAt) : &value;
                         const uint32_t bytes = length ? length : 4;
+                        uint32_t written = 0;
                         if (IOMemoryDescriptor *out = args->structureOutputDescriptor) {
                             const uint32_t n = bytes < args->structureOutputDescriptorSize ? bytes : args->structureOutputDescriptorSize;
                             if (out->prepare() != kIOReturnSuccess) result = kIOReturnVMError;
                             else {
                                 if (out->writeBytes(0, from, n) != n) result = kIOReturnVMError;
-                                else args->structureOutputDescriptorSize = n;
-                                out->complete();
+                                else { args->structureOutputDescriptorSize = n; written = n; }
+                                if (out->complete() != kIOReturnSuccess) result = kIOReturnVMError;
                             }
                         } else if (args->structureOutput) {
                             const uint32_t n = bytes < args->structureOutputSize ? bytes : args->structureOutputSize;
-                            memcpy(args->structureOutput, from, n); args->structureOutputSize = n;
+                            memcpy(args->structureOutput, from, n); args->structureOutputSize = n; written = n;
                         }
+                        if (!result && session && capacity && written && written <= capacity)
+                            sheng_wifi_observation_complete(session, reqType, written);
                     }
                 }
             }
         }
+        // On SET the inline buffer can contain authentication material, including failed requests.
+        volatile uint8_t *wipe = input;
+        if (clearInput)
+            for (size_t i=0; i<kInputSize; ++i) wipe[i]=0;
         IOFreeData(input, kInputSize);
         return result;
     }

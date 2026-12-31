@@ -51,6 +51,62 @@ def check_staging(gop, target):
     print('PASS isolated sheng staging and changed input refusal', flush=True)
 
 
+def run_cadence(target):
+    source = (target / 'NativeLegacyDisplay.cpp').read_text()
+    start = source.index('    bool getRefreshAttributes(uint64_t *words,bool fixed) override')
+    method = source[start:source.index('\n    }', start) + 6]
+    unit = r'''
+#include <cassert>
+#include <cstdint>
+struct IOMobileFramebufferLegacy {
+    virtual bool getRefreshAttributes(uint64_t *,bool) { return true; }
+};
+struct Test : IOMobileFramebufferLegacy {
+    bool primary=true, directOn=true, vsyncTimer=true, gopHwVblank=true, panelPowerOff=false;
+    bool asleep=false, refuse=false;
+    unsigned vsyncHz=120, reports=0;
+    uint64_t vsyncInterval=8333333, vsyncNext=1, vsyncPllAnchor=2, measuredPeriod=3, lastConfirmedLatchAbs=4;
+    struct { int n; void reset(){ ++n; } } periodEst{};
+    bool systemSleepingNow() { return asleep; }
+    bool native_legacy_set_refresh_properties(void *) { ++reports; return !refuse; }
+    void native_legacy_vsync_observed(unsigned, unsigned) {}
+    unsigned native_legacy_refresh_hz() { return 120; }
+    void PE_parse_boot_argn(const char *, unsigned *, unsigned) {}
+    void nanoseconds_to_absolutetime(uint64_t ns, uint64_t *ticks) { *ticks=ns; }
+    uint64_t mach_absolute_time() { return 123; }
+#include "ShengPanelCadence.inc"
+''' + method + r'''
+};
+int main() {
+    Test d;
+    assert(!d.setShengCadence(90));
+    d.gopHwVblank=false; assert(!d.setShengCadence(60)); d.gopHwVblank=true;
+    d.asleep=true; assert(!d.setShengCadence(60)); d.asleep=false;
+    d.panelPowerOff=true; assert(!d.setShengCadence(60)); d.panelPowerOff=false;
+    assert(!d.reports && !d.shengCadence);
+    d.refuse=true; assert(!d.setShengCadence(60));
+    assert(d.reports==2 && d.vsyncHz==120 && !d.shengCadence && !d.periodEst.n);
+    d.refuse=false;
+    for (unsigned hz : {60u,120u,60u}) {
+        assert(d.setShengCadence(hz) && d.vsyncHz==hz && d.shengCadence==hz);
+        assert(d.vsyncInterval==1000000000ull/hz && d.vsyncNext==d.vsyncInterval+123);
+        assert(!d.vsyncPllAnchor && !d.measuredPeriod && !d.lastConfirmedLatchAbs);
+        uint64_t words[4]={};
+        assert(d.getRefreshAttributes(words,false) && words[0]==(1ull<<32)/hz);
+        assert(words[0]==words[2] && words[1]==words[3]);
+    }
+    assert(d.periodEst.n==3 && d.reports==5);
+    assert(d.setShengCadence(60) && d.periodEst.n==3 && d.reports==5);
+}
+'''
+    exe = target / 'cadence'
+    subprocess.run([os.environ.get('CXX', 'clang++'), '-std=c++17', '-Wall', '-Wextra', '-Werror',
+                    '-include', 'initializer_list', '-fsanitize=address,undefined', '-I', target,
+                    '-x', 'c++', '-', '-o', exe], input=unit, text=True, check=True)
+    subprocess.run([exe], check=True)
+    print('PASS paired cadence, fixed refresh intervals, refusal and restore', flush=True)
+
+
 def run_layers(gop, target):
     tests = target / 'Test'
     tests.mkdir()
@@ -122,6 +178,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix='sheng-dpu9-host-') as tmp:
         target = Path(tmp) / 'frontend'
         check_staging(args.gop, target)
+        run_cadence(target)
         run_layers(args.gop, target)
         run_swaps(args.gop, target)
         backend = [sys.executable, HERE / 'check-dpu9-backend-host.py', '--gop', target]

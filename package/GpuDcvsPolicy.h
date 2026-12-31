@@ -200,7 +200,7 @@ static inline ShengGpuDcvsConfig sheng_gpu_dcvs_effective_config_ex(
 
     if (cfg.floor < 1u) cfg.floor = 1u;
     if (cfg.floor > SHENG_GPU_TOP) cfg.floor = SHENG_GPU_TOP;
-    if (cfg.max_level < cfg.floor) cfg.max_level = cfg.floor;
+    if (cfg.max_level < cfg.floor) cfg.floor = cfg.max_level;
     if (cfg.active_floor < cfg.floor) cfg.active_floor = cfg.floor;
     if (cfg.active_floor > cfg.max_level) cfg.active_floor = cfg.max_level;
     if (cfg.thermal_floor < 1u) cfg.thermal_floor = 1u;
@@ -352,10 +352,18 @@ static inline ShengGpuDcvsDecision sheng_gpu_dcvs_decide(
                 out.warm_capped = true;
             }
         }
-    } else {
-        st->cooling = false;
-        st->warm_cap = 0u;
+    } else if (st->cooling || st->warm_cap) {
+        /* Only a valid reading can release an existing limit. A lower power-mode
+         * ceiling still applies while TSENS is unavailable. */
+        const unsigned held = st->cooling ? tfloor : st->warm_cap;
+        out.cooling_sample = st->cooling;
+        if (out.want > held) {
+            out.want = held;
+            out.reason = 3u;
+            out.warm_capped = !st->cooling;
+        }
     }
+    if (out.want <= in->cur) out.display_boosted = false;
     return out;
 }
 

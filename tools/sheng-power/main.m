@@ -3,24 +3,7 @@
 #import <Cocoa/Cocoa.h>
 #include <stdio.h>
 #include <string.h>
-#include <sys/sysctl.h>
-#include "power.h"
-
-static void readText(const char *key, char *buf, size_t cap) {
-    size_t n = cap;
-    if (sysctlbyname(key,buf,&n,NULL,0) || !power_text_valid(buf,n,cap))
-        buf[0] = 0;
-}
-
-static PowerSample sample(void) {
-    char charger[2048], cpu[3072];
-    int mode = -1;
-    size_t n = sizeof(mode);
-    if (sysctlbyname("kern.unixnu_power_mode",&mode,&n,NULL,0) || n != sizeof(mode)) mode = -1;
-    readText("kern.unixnu_charger_diag",charger,sizeof(charger));
-    readText("kern.unixnu_cpufreq",cpu,sizeof(cpu));
-    return power_parse(charger,cpu,mode);
-}
+#import "readings.h"
 
 static NSTextField *field(NSView *parent, NSRect rect, NSString *text, CGFloat size, BOOL strong) {
     NSTextField *f = [NSTextField wrappingLabelWithString:text];
@@ -47,15 +30,6 @@ static void divider(NSView *v, CGFloat y) {
     [v addSubview:line];
 }
 
-static NSString *modeTitle(int mode) {
-    switch (mode) {
-        case 0: return @"标准";
-        case 1: return @"低功耗";
-        case 2: return @"高性能";
-        default: return @"不可用";
-    }
-}
-
 static NSString *reaction(int t) {
     switch (t) {
         case 0: return @"正常";
@@ -74,7 +48,7 @@ static NSString *reaction(int t) {
     double requestedAt;
 }
 @property(strong) NSWindow *window;
-@property(strong) NSTextField *mode, *pack, *usb, *cpu, *summary, *caution, *notice;
+@property(strong) NSTextField *mode, *pack, *usb, *cpu, *summary, *caution, *notice, *die;
 @property(strong) NSButton *low, *normal;
 @property(strong) NSTimer *timer;
 @end
@@ -83,23 +57,24 @@ static NSString *reaction(int t) {
 - (void)applicationDidFinishLaunching:(NSNotification *)note {
     (void)note;
     awaiting = -1;
-    self.window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0,0,542,467)
+    self.window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0,0,542,499)
         styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable
         backing:NSBackingStoreBuffered defer:NO];
     self.window.title = @"Sheng Power";
     self.window.releasedWhenClosed = NO;
     NSView *v = self.window.contentView;
-    field(v,NSMakeRect(26,403,338,40),@"电源与温度",26,YES);
-    self.mode=field(v,NSMakeRect(353,408,160,29),@"读取中",19,YES);
+    field(v,NSMakeRect(26,435,338,40),@"电源与温度",26,YES);
+    self.mode=field(v,NSMakeRect(353,440,160,29),@"读取中",19,YES);
     self.mode.alignment=NSTextAlignmentRight;
-    field(v,NSMakeRect(27,381,485,22),@"小米平板 6S Pro    ·    每 4 秒读取驱动缓存，电池更新较慢",14,NO);
-    divider(v,368);
-    field(v,NSMakeRect(26,326,151,23),@"电池温度",14,NO);
-    field(v,NSMakeRect(194,326,151,23),@"USB-C 接口",14,NO);
-    field(v,NSMakeRect(364,326,155,23),@"最忙 CPU 簇",14,NO);
-    self.pack=field(v,NSMakeRect(26,284,164,42),@"—",25,YES);
-    self.usb=field(v,NSMakeRect(194,284,164,42),@"—",25,YES);
-    self.cpu=field(v,NSMakeRect(364,284,151,42),@"—",25,YES);
+    field(v,NSMakeRect(27,413,485,22),@"小米平板 6S Pro    ·    每 4 秒读取驱动缓存，电池更新较慢",14,NO);
+    divider(v,400);
+    field(v,NSMakeRect(26,358,151,23),@"电池温度",14,NO);
+    field(v,NSMakeRect(194,358,151,23),@"USB-C 接口",14,NO);
+    field(v,NSMakeRect(364,358,155,23),@"最忙 CPU 簇",14,NO);
+    self.pack=field(v,NSMakeRect(26,316,164,42),@"—",25,YES);
+    self.usb=field(v,NSMakeRect(194,316,164,42),@"—",25,YES);
+    self.cpu=field(v,NSMakeRect(364,316,151,42),@"—",25,YES);
+    self.die=field(v,NSMakeRect(26,284,492,27),@"",14,NO);
     self.summary=field(v,NSMakeRect(26,249,492,31),@"",15,YES);
     divider(v,241);
     self.caution=field(v,NSMakeRect(26,174,490,50),@"",15,NO);
@@ -137,14 +112,15 @@ static NSString *reaction(int t) {
     if (unused && self.window.isMiniaturized) return;
     PowerSample s=[self reading];
     BOOL confirmed=power_mode_confirmed(s);
-    self.mode.stringValue=s.mode<0 || confirmed ? modeTitle(s.mode) :
-        [NSString stringWithFormat:@"%@ · 未确认",modeTitle(s.mode)];
+    self.mode.stringValue=modeStatus(s);
     self.mode.textColor=confirmed && s.mode==1 ? NSColor.systemGreenColor : NSColor.labelColor;
-    self.pack.stringValue=s.pack_valid ? [NSString stringWithFormat:@"%.1f °C",s.pack_centi/100.0] : @"—";
-    self.usb.stringValue=s.usb_valid ? [NSString stringWithFormat:@"%.1f °C",s.usb_milli/1000.0] : @"—";
+    self.pack.stringValue=packTemperature(s);
+    self.usb.stringValue=usbTemperature(s);
     self.cpu.stringValue=s.cpu_busy_pm>=0 ? [NSString stringWithFormat:@"%.0f %%",s.cpu_busy_pm/10.0] : @"—";
-    NSString *input=!s.source_known ? @"供电未知" : s.charging ? @"正在充电" : s.external ? @"外接电源" : @"电池供电";
-    self.summary.stringValue=[NSString stringWithFormat:@"%@    ·    系统热压力    %@",input,reaction(s.pressure)];
+    self.summary.stringValue=[NSString stringWithFormat:@"%@    ·    系统热压力    %@",powerSource(s),reaction(s.pressure)];
+    self.die.stringValue=[NSString stringWithFormat:@"CPU  %@      GPU  %@      内存  %@",
+        dieTemperature(s.cpu_temp_valid,s.cpu_mc),dieTemperature(s.gpu_temp_valid,s.gpu_mc),
+        dieTemperature(s.mem_temp_valid,s.mem_mc)];
     self.caution.textColor=s.hot ? NSColor.systemRedColor : NSColor.secondaryLabelColor;
     if (s.hot)
         self.caution.stringValue=@"检测到升温或保护标志。请停止使用，安全时拔掉充电线、关机降温。";
@@ -152,8 +128,12 @@ static NSString *reaction(int t) {
         self.caution.stringValue=@"无法核对电池温度的采样时间。旧版内核或数据异常时仅显示读数，不能切换模式。";
     else if (s.pack_stale)
         self.caution.stringValue=@"电池温度读数已过期。等待驱动重新采样后再切换模式。";
+    else if (s.observed && !s.capacity_known)
+        self.caution.stringValue=@"本次未读到有效电量。等待下一次采样后再切换模式。";
     else if (!s.console_ready)
         self.caution.stringValue=@"等待有效的 sheng 电池和调频数据。缺失数据以横线显示，暂不切换模式。";
+    else if (s.soc_incomplete && s.mode==1)
+        self.caution.stringValue=@"芯片温度缺失或已过期，暂时保持低功耗。等待新采样后再切回标准。";
     else if (s.pack_centi <= 0)
         self.caution.stringValue=@"电池温度读数偏低，暂不切换模式。";
     else if (s.external && !s.usb_valid)
@@ -224,8 +204,8 @@ int main(int argc, const char **argv) {
         if (argc==2 && !strcmp(argv[1],"--self-test")) {
             // No device, window, AppleScript execution or administrator prompt in CI.
             const char *cpu="version=1 available=1 mode=4 panel_off=0 age_ns=8000000 power_mode=0 thermal_level=0\n";
-            const char *battery="battery: st=4 fl=11 ans=85 temp=2950\nbattery-raw: temp=2950 valid=a1 temp_age_ms=10 inhibited=0\ncharger: on=0\n";
-            const char *legacy="battery: st=4 fl=11 ans=85 temp=2950\nbattery-raw: temp=2950 valid=a1\ncharger: on=0\n";
+            const char *battery="battery: st=4 pct=59 fl=11 ans=85 temp=2950\nbattery-raw: temp=2950 valid=a5 temp_age_ms=10 inhibited=0\ncharger: on=0\n";
+            const char *legacy="battery: st=4 pct=59 fl=11 ans=85 temp=2950\nbattery-raw: temp=2950 valid=a5\ncharger: on=0\n";
             PowerSample s=power_parse(battery,cpu,0);
             ChargeClock now={0};
             power_freshness(&s,&now,1);

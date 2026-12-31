@@ -162,11 +162,57 @@ static void test_sustained_critical_sleeping(void) {
     assert(ext.sleeping == 0);
 }
 
+static void test_critical_dropouts(void) {
+    struct thermal_level_state s;
+    struct thermal_level_ext_state ext;
+    thermal_level_init(&s);
+    thermal_level_ext_init(&ext);
+    int32_t g[THERMAL_GROUPS];
+    set_groups(g, 50000, 50000, 108000, 50000, 50000, 50000);
+    struct thermal_level_ext_input in = {35000, 0, 1000000000ull};
+    assert(thermal_level_step_multi(&s, &ext, g, 1, 1, &in) == THERMAL_LEVEL_HEAVY);
+    // Re-reading the same TSENS sample cannot qualify a sustained critical event.
+    in.now_ns += 3000000000ull;
+    assert(thermal_level_step_multi(&s, &ext, g, 1, 1, &in) == THERMAL_LEVEL_HEAVY);
+    // A newly hot pack cannot borrow the CPU's elapsed time.
+    g[THERMAL_GROUP_CPU_D2] = 50000;
+    in.batt_mc = 52000;
+    assert(thermal_level_step_multi(&s, &ext, g, 1, 2, &in) == THERMAL_LEVEL_TRAPPING);
+    in.now_ns += 3000000000ull;
+    assert(thermal_level_step_multi(&s, &ext, g, 1, 3, &in) == THERMAL_LEVEL_SLEEPING);
+    in.batt_mc = THERMAL_NONE;
+    assert(thermal_level_step_multi(&s, &ext, g, 1, 4, &in) == THERMAL_LEVEL_SLEEPING);
+    in.batt_mc = 35000;
+    assert(thermal_level_step_multi(&s, &ext, g, 1, 5, &in) == THERMAL_LEVEL_NOMINAL);
+    g[THERMAL_GROUP_GPU] = 110000;
+    assert(thermal_level_step_multi(&s, &ext, g, 1, 6, &in) == THERMAL_LEVEL_TRAPPING);
+    in.now_ns += 3000000000ull;
+    assert(thermal_level_step_multi(&s, &ext, g, 1, 7, &in) == THERMAL_LEVEL_SLEEPING);
+    // The other five groups are cool, but the actual hot group disappeared.
+    g[THERMAL_GROUP_GPU] = THERMAL_NONE;
+    assert(thermal_level_step_multi(&s, &ext, g, 1, 8, &in) == THERMAL_LEVEL_SLEEPING);
+    g[THERMAL_GROUP_GPU] = 50000;
+    assert(thermal_level_step_multi_groups(&s, &ext, g, 1, 9, &in,
+        THERMAL_PARTIAL_GROUP(THERMAL_GROUP_GPU)) == THERMAL_LEVEL_SLEEPING);
+    assert(thermal_level_step_multi(&s, &ext, g, 1, 10, &in) == THERMAL_LEVEL_NOMINAL);
+    // Missing and backwards time interrupt a critical hold. A new series still qualifies.
+    g[THERMAL_GROUP_GPU] = 110000;
+    in.now_ns = 20000000000ull;
+    assert(thermal_level_step_multi(&s, &ext, g, 1, 11, &in) == THERMAL_LEVEL_TRAPPING);
+    in.now_ns = 25000000000ull;
+    assert(thermal_level_step_multi(&s, &ext, g, 1, 12, &in) == THERMAL_LEVEL_TRAPPING);
+    in.now_ns = 23000000000ull;
+    assert(thermal_level_step_multi(&s, &ext, g, 1, 13, &in) == THERMAL_LEVEL_TRAPPING);
+    in.now_ns = 26000000000ull;
+    assert(thermal_level_step_multi(&s, &ext, g, 1, 14, &in) == THERMAL_LEVEL_SLEEPING);
+}
+
 int main(void) {
     test_sampler_period();
     test_stats_helpers();
     test_multisource_fusion_and_hysteresis();
     test_sustained_critical_sleeping();
+    test_critical_dropouts();
     printf("PASS: thermal_level_multisource_c (all scenarios)\n");
     return 0;
 }
@@ -311,8 +357,18 @@ extern "C" {
 volatile uint32_t native_thermal_info[9] = {2, 1, 0, 0, 0, 0, 0, 0, 0};
 volatile int32_t native_thermal_now[8] = {50000, 50000, 50000, 50000, 50000, 50000, 50000, 50000};
 volatile int32_t native_battery_stats[16] = {4, 80, 4100, 0, 3200, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+volatile int32_t native_battery_raw[10] = {};
 volatile int32_t native_charger_stats[16] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
-void sheng_thermal_sample(void) { native_thermal_info[1] = native_thermal_info[1] + 1; }
+static int32_t gPackAge = 0;
+static ShengThermalGroupSnapshot gPublished;
+int32_t sheng_battery_temp_age_ms(int32_t raw) { return raw == native_battery_stats[4] ? gPackAge : -1; }
+void sheng_thermal_sample(void) {
+    native_thermal_info[1] = native_thermal_info[1] + 1;
+    gPublished.sample_count = native_thermal_info[1];
+    gPublished.sample_ns = gNowNs;
+    for (unsigned g = 0; g < THERMAL_GROUPS; ++g) gPublished.groups[g] = native_thermal_now[g];
+}
+bool sheng_thermal_group_snapshot(ShengThermalGroupSnapshot *s) { *s = gPublished; return true; }
 }
 
 int main() {
@@ -473,6 +529,76 @@ int main() {
     assert(sheng_thermal_pressure_level == THERMAL_LEVEL_NOMINAL);
     assert(gIopmEvents.size() == 6 && gIopmEvents.back().val == 0u);
 
+    // A partially written diagnostic row never overrides the last complete sample.
+    gNowNs += 1000000000ull;
+    sheng_thermal_sample();
+    native_thermal_now[THERMAL_GROUP_CPU_D2] = 110000;
+    sheng_thermal_level_tick();
+    assert(sheng_thermal_pressure_level == THERMAL_LEVEL_NOMINAL);
+    gNowNs += 1000000000ull;
+    sheng_thermal_sample();
+    gNowNs += 2100000000ull;
+    sheng_thermal_level_tick();
+    assert(sheng_thermal_pressure_level == THERMAL_LEVEL_NOMINAL);
+    native_thermal_now[THERMAL_GROUP_CPU_D2] = 50000;
+
+    // A battery sample without a matching receipt cannot start or release a thermal event.
+    gPackAge = -1;
+    native_battery_stats[4] = 5300;
+    gNowNs += 1000000000ull;
+    sheng_thermal_sample();
+    sheng_thermal_level_tick();
+    assert(sheng_thermal_pressure_level == THERMAL_LEVEL_NOMINAL);
+    native_battery_stats[5] = 3;
+    gPackAge = 25000;
+    gNowNs += 1000000000ull;
+    sheng_thermal_sample();
+    sheng_thermal_level_tick();
+    assert(sheng_thermal_pressure_level == THERMAL_LEVEL_TRAPPING);
+    native_battery_stats[4] = 3500;
+    gPackAge = 25001;
+    gNowNs += 3000000000ull;
+    sheng_thermal_sample();
+    sheng_thermal_level_tick();
+    assert(sheng_thermal_pressure_level == THERMAL_LEVEL_TRAPPING);
+    assert(gIopmNotifs.size() == 1);
+    native_battery_stats[5] = 1;
+    gPackAge = 80000;
+    gNowNs += 1000000000ull;
+    sheng_thermal_sample();
+    sheng_thermal_level_tick();
+    assert(sheng_thermal_pressure_level == THERMAL_LEVEL_NOMINAL);
+    // A lost charger reading cannot release pressure. A confirmed detach can.
+    gPackAge = 0;
+    native_battery_stats[5] = 3;
+    native_charger_stats[0] = 1;
+    native_charger_stats[10] = 15;
+    gNowNs += 1000000000ull;
+    sheng_thermal_sample();
+    sheng_thermal_level_tick();
+    assert(sheng_thermal_pressure_level == THERMAL_LEVEL_TRAPPING);
+    native_charger_stats[10] = -1;
+    native_charger_stats[0] = 0;
+    native_battery_stats[5] = 1;
+    gNowNs += 1000000000ull;
+    sheng_thermal_sample();
+    sheng_thermal_level_tick();
+    assert(sheng_thermal_pressure_level == THERMAL_LEVEL_TRAPPING);
+    native_battery_raw[7] = 1 << 7;
+    gNowNs += 1000000000ull;
+    sheng_thermal_sample();
+    sheng_thermal_level_tick();
+    assert(sheng_thermal_pressure_level == THERMAL_LEVEL_NOMINAL);
+    // A sleep transition resets an unfinished overtemperature hold.
+    native_thermal_now[THERMAL_GROUP_CPU_D2] = 108000;
+    gNowNs += 1000000000ull;
+    sheng_thermal_sample();
+    sheng_thermal_level_tick();
+    gPublished.sleep_epoch++;
+    gNowNs += 3000000000ull;
+    sheng_thermal_sample();
+    sheng_thermal_level_tick();
+    assert(sheng_thermal_pressure_level == THERMAL_LEVEL_HEAVY && gIopmNotifs.size() == 1);
     assert(gPublishedService);
     delete gPublishedService;
     gPublishedService = nullptr;
@@ -528,10 +654,13 @@ with tempfile.TemporaryDirectory(prefix="thermal-level-host-") as tmp:
         "IOKit/IOLib.h",
         "IOKit/IOLocks.h",
         "IOKit/IOPlatformExpert.h",
+        "IOKit/IOMemoryDescriptor.h",
+        "IOKit/IODeviceMemory.h",
         "IOKit/pwr_mgt/IOPM.h",
         "IOKit/pwr_mgt/RootDomain.h",
         "libkern/c++/OSSymbol.h",
         "kern/clock.h",
+        "kern/thread.h",
         "mach/kmod.h",
         "mach/mach_time.h",
         "pexpert/pexpert.h",
@@ -545,5 +674,11 @@ with tempfile.TemporaryDirectory(prefix="thermal-level-host-") as tmp:
     run([cxx, "-std=gnu++2b"] + san + ["-Wno-unused-parameter", "-I", str(fake), "-I", str(PACKAGE),
                                         str(src_prod), "-o", str(exe_prod)])
     run([str(exe_prod)])
+
+    probe = t / "thermal_probe_prod"
+    run([cxx, "-std=gnu++2b"] + san + ["-I", str(fake), "-I", str(PACKAGE),
+                                        str(PACKAGE / "tests/thermal_probe_host.cpp"), "-o", str(probe)])
+    run([str(probe)])
+    run([str(probe), "lock-failure"])
 
 print("PASS: thermal level multi-source host suite")

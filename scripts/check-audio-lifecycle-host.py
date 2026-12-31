@@ -23,14 +23,18 @@ signatures = ('uint32_t nextToken(', 'uint32_t captureMapHandle(', 'bool mapCapt
               'bool setupAmps(', 'bool playStockAmps(', 'bool outputStockAmps(', 'bool muteStockAmps(',
               'bool unmuteStockAmps(', 'bool pauseStockAmps(', 'bool checkStockAmps(',
               'bool submit(', 'bool graphs(', 'bool powerUpAmps(', 'void startOutput(', 'void stopOutput() {',
-              'void syncOutputMute(',
+              'void syncOutputMute(', 'int64_t driftLimit(', 'uint64_t settlePeriods(', 'void syncCapture(',
               'bool askCapture(', 'void startInput(', 'void stopInput() {', 'void captured(',
               'void handle(const ArAnswer &a) {', 'void observeStockDspState(', 'bool openGraphs(', 'bool stockDapPolicy(',
               'bool stageStockGraph(', 'bool resetStockAmps(', 'bool recoverStockOutput() {',
               'bool closeMicGraphs(', 'bool openMicGraphs(', 'bool recoverStockInput() {')
 with tempfile.TemporaryDirectory() as tmp:
     out = Path(tmp)
-    (out / 'audio-lifecycle-production.inc').write_text('\n\n'.join(function(s) for s in signatures) + '\n')
+    body = '\n\n'.join(function(s) for s in signatures)
+    mac = '#if XNU_TARGET_OS_OSX\n' + function('bool micRequested(') + '\n' + function('bool setMicTxMute(') + '\n#endif\n'
+    body = body.replace('bool askCapture(', mac + 'bool askCapture(')
+    body += '\n#if XNU_TARGET_OS_OSX\n' + function('bool micStream(') + '\n#endif\n'
+    (out / 'audio-lifecycle-production.inc').write_text(body)
     common = ['-Wall', '-Wextra', '-Werror', '-O1', '-g', '-fsanitize=address,undefined', '-I', str(PACKAGE)]
     objects = []
     for name in ('ShengGpr', 'ShengAudioReach', 'ShengCs35l43'):
@@ -38,11 +42,13 @@ with tempfile.TemporaryDirectory() as tmp:
         subprocess.run(['cc', '-std=c11', *common, '-c', str(PACKAGE / (name + '.c')), '-o', str(obj)], check=True)
         objects.append(str(obj))
     exe = out / 'audio-lifecycle-host'
-    subprocess.run(['c++', '-std=c++17', *common, '-I', str(out), str(PACKAGE / 'tests/audio_lifecycle_host.cpp'),
-                    *objects, '-o', str(exe)], check=True)
-    result = subprocess.run([str(exe)], capture_output=True, text=True,
-                            env={**os.environ, 'ASAN_OPTIONS': 'detect_leaks=0', 'UBSAN_OPTIONS': 'halt_on_error=1'})
-print(result.stdout.strip())
-if result.stderr:
-    print(result.stderr, end='')
-raise SystemExit(0 if result.returncode == 0 and result.stdout.startswith('PASS') else 1)
+    for macos in (0, 1):
+        subprocess.run(['c++', '-std=c++17', *common, f'-DXNU_TARGET_OS_OSX={macos}', '-I', str(out),
+                        str(PACKAGE / 'tests/audio_lifecycle_host.cpp'), *objects, '-o', str(exe)], check=True)
+        result = subprocess.run([str(exe)], capture_output=True, text=True,
+                                env={**os.environ, 'ASAN_OPTIONS': 'detect_leaks=0', 'UBSAN_OPTIONS': 'halt_on_error=1'})
+        print(result.stdout.strip(), 'macOS' if macos else 'legacy')
+        if result.stderr:
+            print(result.stderr, end='')
+        if result.returncode or not result.stdout.startswith('PASS'):
+            raise SystemExit(1)

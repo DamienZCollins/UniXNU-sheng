@@ -341,7 +341,10 @@ public:
     }
     void setEnabled(bool on) {
         enabled = on ? 1 : 0;
-#if !NATIVE_COVER_POINTER
+#if NATIVE_COVER_POINTER
+        // A folded cover remains attached while its keys and trackpad are disabled.
+        setProperty("ShengCoverInputEnabled", on);
+#else
         const uint8_t report[2] = {kPowerId, enabled};
         submit(report, sizeof report);
 #endif
@@ -400,6 +403,9 @@ public:
         // palm contacts without hardware confidence are lifted in wn8030_touchpad_report / KeyboardProbe.cpp).
         if (!setProperty("HIDDefaultBehavior", true)) return false;
 #if NATIVE_COVER_POINTER
+        // Created on first attach. Presence survives sleep, folding and controller recovery.
+        setProperty("ShengCoverAttached", true);
+        setProperty("ShengCoverInputEnabled", enabled != 0);
         // Child-before-parent startup: start ShengTrackpadCover before this->IOHIDDevice::start(provider) registers
         // ShengKeyboardCover, and terminate + release the child if parent registration fails.
         trackpad = new ShengTrackpadCover;
@@ -467,6 +473,15 @@ extern "C" void sheng_keyboard_cover_input(IOService *device, const uint8_t *rep
 extern "C" void sheng_keyboard_cover_enable(IOService *device, bool enabled) {
     ShengKeyboardCover *cover = OSDynamicCast(ShengKeyboardCover, device);
     if (cover) cover->setEnabled(enabled);
+}
+extern "C" void sheng_keyboard_cover_presence(IOService *device, bool attached) {
+#if NATIVE_COVER_POINTER
+    ShengKeyboardCover *cover = OSDynamicCast(ShengKeyboardCover, device);
+    if (cover) cover->setProperty("ShengCoverAttached", attached);
+#else
+    (void)device;
+    (void)attached;
+#endif
 }
 extern "C" void sheng_keyboard_cover_tick(IOService *device) {
     ShengKeyboardCover *cover = OSDynamicCast(ShengKeyboardCover, device);

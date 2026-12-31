@@ -8,12 +8,20 @@ p = argparse.ArgumentParser(description=__doc__)
 p.add_argument('component', type=Path)
 p.add_argument('output', type=Path)
 p.add_argument('--tree', type=Path, required=True)
+p.add_argument('--sheng-uvc', action='store_true', help='Stage the pinned macOS 26C5035r UVC bridge')
 a = p.parse_args()
 
 component, tree, out = a.component.resolve(), a.tree.resolve(), a.output.resolve()
 out.mkdir(parents=True, exist_ok=True)
 recipe = json.loads((tree / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/osfmk/DEVELOPMENT/startup.o.json').read_text().strip().rstrip(','))
 sources = sorted((component / 'src').glob('*.c'))
+inputs = [*sources, component / 'kernel/QcomCameraDarwin.cpp',
+          Path(__file__).resolve().parents[1] / 'package/ShengCamera.h']
+staged = {}
+if a.sheng_uvc:
+    from sheng_camera_overlay import prepare
+    staged, inputs = prepare(component, out)
+    sources = [staged.get(source.name, source) for source in sources]
 includes = [component / 'include', component / 'src', tree / '.cache/xnu-work/osfmk']
 objects = []
 
@@ -44,7 +52,8 @@ for source in sources:
 (out / 'report.json').write_text(json.dumps(dict(
     built=True,
     hardware_verified=False,
-    source={str(s): hashlib.sha256(s.read_bytes()).hexdigest() for s in sources},
+    source={str(s): hashlib.sha256(s.read_bytes()).hexdigest() for s in inputs},
+    staged={name: hashlib.sha256(s.read_bytes()).hexdigest() for name, s in staged.items()},
     objects={o.name: hashlib.sha256(o.read_bytes()).hexdigest() for o in objects},
 ), indent=2) + '\n')
 for obj in objects:

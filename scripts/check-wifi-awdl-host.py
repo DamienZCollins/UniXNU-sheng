@@ -40,6 +40,7 @@ struct MockDriver {
   uint32_t last_mode = 0;
   int chanseq_calls = 0;
   int sleep_quiesce_calls = 0;
+  uint32_t available = 1u;
   int wake_calls = 0;
   int link_up = 0;
   int tx_action_calls = 0;
@@ -98,8 +99,12 @@ static void m_sleep_quiesce(void *ctx) {
   d->st.oper_mode = 0u;
 }
 
-static void m_post_event(void *ctx, uint32_t code, const void *, size_t) {
+static void m_post_event(void *ctx, uint32_t code, const void *payload, size_t size) {
   auto *d = static_cast<MockDriver *>(ctx);
+  if (code == SHENG_A80211_EV_DRIVER_AVAILABLE) {
+    CHECK(payload && size == sizeof d->available);
+    memcpy(&d->available, payload, size);
+  }
   d->events.push_back(code);
 }
 
@@ -791,6 +796,7 @@ int main() {
   sheng_awdl_handle_wake(&st, &ops);
   CHECK(st.sleeping == 0u && st.power_on == 0u);
   CHECK(drv.events.size() == 1u && drv.events[0] == SHENG_A80211_EV_DRIVER_AVAILABLE);
+  CHECK(drv.available == 0u);
 
   // 10b. System sleep/wake regression (cd88an): when Wi-Fi radio is ON, even back-to-back
   //      sleep quiesce calls (ShengSleep + PMRootDomain) followed by system wake MUST restore
@@ -814,6 +820,39 @@ int main() {
   CHECK(st.sleeping == 0u && st.power_on == 0u);
   sheng_awdl_handle_radio_power(&st, &ops, 1);
   CHECK(st.power_on == 1u && st.sleeping == 0u);
+
+  // A panel event cannot override the radio selection or end platform sleep.
+  // Exercise both PM callback orders and a stale driver status after quiesce.
+  for (unsigned order = 0; order < 4; ++order) {
+    for (unsigned radio = 0; radio < 2; ++radio) {
+      sheng_awdl_handle_radio_power(&st, &ops, 1);
+      int stops = drv.sleep_quiesce_calls;
+      if (order & 1u) sheng_awdl_handle_sleep(&st, &ops);
+      sheng_awdl_handle_panel_power(&st, &ops, 0);
+      sheng_awdl_handle_sleep(&st, &ops);
+      sheng_awdl_handle_radio_power(&st, &ops, radio);
+      CHECK(drv.sleep_quiesce_calls == stops + 1 && !drv.available && !st.power_on);
+      drv.st.enabled = 1u;
+      for (int type : { SHENG_A80211_AWDL_SYNC_ENABLED, SHENG_A80211_AWDL_SYNC_STATE }) {
+        val = 99; len = 0;
+        CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 0, type, &val, &len, nullptr, 0) == 0);
+        CHECK(val == 0);
+      }
+      drv.st.enabled = 0u;
+      if (order & 2u) sheng_awdl_handle_panel_power(&st, &ops, 1);
+      else sheng_awdl_handle_wake(&st, &ops);
+      CHECK(!st.power_on && !drv.available && !drv.link_up);
+      if (order & 2u) sheng_awdl_handle_wake(&st, &ops);
+      else sheng_awdl_handle_panel_power(&st, &ops, 1);
+      CHECK(st.power_on == radio && drv.available == radio && !drv.link_up);
+      val = 1; len = 0;
+      CHECK(sheng_awdl_handle_ioctl(&st, &ops, &err, 1, SHENG_A80211_AWDL_SYNC_ENABLED, &val, &len, nullptr, 0) == 0);
+      CHECK(st.sync_enabled == radio && drv.link_up == (int)radio);
+      sheng_awdl_handle_panel_power(&st, &ops, 0);
+      sheng_awdl_handle_panel_power(&st, &ops, 1);
+      CHECK(st.power_on == radio && drv.available == radio && !drv.link_up);
+    }
+  }
 
   // 11. IO80211 IOUC event pipe ring layout, wraparound 'P' padding, consumer roundtrip, and bounds hardening.
   static_assert(sizeof(sheng_awdl_iouc_event_meta) == 0x30u, "IOUC event metadata must be 48 bytes");

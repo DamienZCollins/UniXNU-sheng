@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Host ASan/UBSan and wiring checks for ShengDp (USB-C DisplayPort Alt-Mode)."""
+import argparse
 import re
 import subprocess
 import sys
@@ -8,6 +9,11 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGE = ROOT / 'kits/sheng' if (ROOT / 'kits/sheng').is_dir() else ROOT / 'package'
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument('--gop', type=Path, help='Pinned GopFramebuffer checkout for the slot audit')
+args = parser.parse_args()
+if args.gop and not (args.gop / 'NativeDpuBackend.h').is_file():
+    parser.error('Missing NativeDpuBackend.h under --gop')
 
 with tempfile.TemporaryDirectory(prefix='sheng-dp-host-') as tmp:
     tmp_path = Path(tmp)
@@ -284,7 +290,7 @@ for marker in ('ShengExternalDisplay.cpp', '__ZTV20ShengExternalDisplay', '__GLO
 # Compile the display's declarations against the actual UFS window when available.
 # Standalone device checks still validate the external allocation without submodules.
 slot_check = '#include <stdint.h>\n#include <stddef.h>\n'
-for name in ('kExtSmmuSlotBase', 'kExtDirectSlots', 'kExtScratchSlot', 'kExtMaxPages'):
+for name in ('kExtSourcePages', 'kExtSmmuSlotBase', 'kExtDirectSlots', 'kExtScratchSlot', 'kExtMaxPages'):
     declaration = re.search(rf'^constexpr unsigned {name}\s*=\s*[^;]+;', ext_src, re.M)
     if not declaration:
         raise SystemExit(f'FAIL: missing external display constant {name}')
@@ -292,7 +298,7 @@ for name in ('kExtSmmuSlotBase', 'kExtDirectSlots', 'kExtScratchSlot', 'kExtMaxP
 slot_check += '''
 static_assert(kExtSmmuSlotBase == 4 && kExtDirectSlots == 3);
 static_assert(kExtScratchSlot == kExtSmmuSlotBase + kExtDirectSlots);
-static_assert(kExtMaxPages == 8192);
+static_assert(kExtMaxPages == 8192 && kExtSourcePages == 16384);
 '''
 ufs = ROOT / 'drivers/ShengUfs'
 includes = ['-I', str(ufs)]
@@ -301,9 +307,9 @@ if (ufs / 'NativeUfs.cpp').is_file():
 #include "SmmuTakeover.h"
 static_assert(kDpuSmmuSlots > kDpuSmmuWritebackSlot && kDpuSmmuWritebackSlot == 12);
 static_assert(kExtScratchSlot < kDpuSmmuWritebackSlot);
-static_assert(kExtMaxPages <= kDpuSmmuSlotPages);
+static_assert(kExtMaxPages <= kDpuSmmuSlotPages && kExtSourcePages <= kDpuSmmuSlotPages);
 '''
-    for gop in (ROOT / 'drivers/GopFramebuffer', ROOT.parent / 'GopFramebuffer',
+    for gop in (args.gop or ROOT / 'drivers/GopFramebuffer', ROOT.parent / 'GopFramebuffer',
                 ROOT.parent / 'UniXNU/drivers/GopFramebuffer'):
         if (gop / 'NativeDpuBackend.h').is_file():
             includes += ['-I', str(gop)]
@@ -319,6 +325,56 @@ subprocess.run(['c++', '-std=c++17', '-fsyntax-only', '-x', 'c++', *includes, '-
                input=slot_check, text=True, check=True)
 
 bde_src = (PACKAGE / 'BootDiagExport.c').read_text()
+capacity = int(re.search(r'const size_t capacity = (\d+)u;',
+                         bde_src.split('static int unixnu_dp_status SYSCTL_HANDLER_ARGS',1)[1])[1])
+tail = dp_src.split('size_t sheng_dp_format_report(',1)[1]
+tail = tail[tail.index('    size_t pos = sheng_dp_format_status'):tail.index('\n}')]
+test = r'''
+#include "ShengDpCore.h"
+#include <cassert>
+#include <cstring>
+#include <cstdio>
+static void stats(uint32_t *e) {
+    for (unsigned i=0;i<18;++i) e[i]=UINT32_MAX;
+}
+static void (*reportStats)(uint32_t *)=stats;
+#define sheng_ext_display_stats (*reportStats)
+static size_t fullReport(char *out,size_t capacity) {
+    ShengDpStatusSnapshot snap={};
+    snap.audio_boot_amdb="unqueried";
+    snap.edid.audio_supported=1;
+    snap.edid.lpcm_stereo_48k_depths=7;
+    snap.edid.mode_count=SHENG_DP_MAX_MODES;
+    snap.dpu_active=1;
+    for (unsigned i=0;i<snap.edid.mode_count;++i) {
+        auto &m=snap.edid.modes[i];
+        m.h_active=3840; m.v_active=2160; m.pixel_clock_khz=594000; m.refresh_hz=45+i;
+        m.h_blank=560; m.v_blank=90; m.h_front_porch=176; m.h_sync_width=88;
+        m.v_front_porch=8; m.v_sync_width=10;
+    }
+    const int st=1;
+    bool haveRegs=true;
+    unsigned handoff=5,retries=6,dbgCtlFlush=UINT32_MAX,dbgCtlFetch=UINT32_MAX,dbgCtlIntf=UINT32_MAX;
+    unsigned dbgCtlMaster=UINT32_MAX,dbgIntfEn=UINT32_MAX,dbgIntfCfg=UINT32_MAX;
+    unsigned dbgStopping=1,dbgDetach=1,dbgReset=1,dbgHpRep=1;
+    int handoffError=-110;
+''' + tail + r'''
+}
+int main() {
+    char out[REPORT_CAPACITY]={};
+    const size_t n=fullReport(out,sizeof out);
+    assert(n && n<sizeof out-1 && strlen(out)==n && out[n-1]=='\n');
+    for(auto label:{"mode[15] 3840x2160@60","dp-audio boot-amdb=unqueried","usb handoff","hidpi r2b","ext conn=","dbg ctl1="})
+        assert(strstr(out,label));
+    puts("PASS complete 16-mode DP readback with audio, handoff, HiDPI, external and debug lines");
+}
+'''
+with tempfile.TemporaryDirectory() as folder:
+    exe=Path(folder)/'full-report'
+    subprocess.run(['c++','-x','c++','-std=c++17','-Wall','-Wextra','-Werror','-O1',
+                    '-fsanitize=address,undefined','-I',PACKAGE,'-DREPORT_CAPACITY='+str(capacity),'-','-o',exe],
+                   input='#include <initializer_list>\n'+test, text=True,check=True)
+    subprocess.run([exe],check=True,timeout=20)
 for marker in ('unixnu_dp_status', 'unixnu_dp_ctrl', 'd_dp_status[] BDE_DC', 'd_dp_ctrl[] BDE_DC'):
     if marker not in bde_src:
         raise SystemExit(f'FAIL: BootDiagExport.c missing {marker!r}')
@@ -366,7 +422,7 @@ constexpr IOReturn kIOReturnSuccess = 0;
 constexpr unsigned kIOMemoryMapperNone = 0;
 constexpr unsigned kExtDirectSlots = 3;
 constexpr unsigned kExtSmmuSlotBase = 4;
-constexpr unsigned kExtMaxPages = 8192;
+constexpr unsigned kExtSourcePages = 16384;
 
 struct OSObject {
     int refs = 1;
@@ -456,7 +512,7 @@ struct ExtHarness {
         ShengDpUbwc ubwc;
     };
     DirectSlot directSlots[kExtDirectSlots]{};
-    uint64_t pageListBuf[kExtMaxPages]{};
+    uint64_t pageListBuf[kExtSourcePages]{};
     uint64_t *pageList = pageListBuf;
     uint64_t directClock = 0;
     int shownSlot = -1;
@@ -488,7 +544,7 @@ int main() {
 
     // 1. Map surface with UBWC companion A into a direct slot, mark it as shownSlot.
     gRegReady = true; gRegComp = &compA; gRegTotal = tot1; gRegOff = off1; gRegPitch = pitch1; gRegFlag = flag1;
-    const int s0 = h.mapDirectSlot(&surf, &linMem);
+    const int s0 = h.mapDirectSlot(&surf, &linMem, h.activeWidth, h.activeHeight);
     assert(s0 >= 0 && s0 < int(kExtDirectSlots));
     assert(h.directSlots[s0].compMemory == &compA && gSlotMapped[kExtSmmuSlotBase + s0] != 0u);
     h.shownSlot = s0;
@@ -496,7 +552,7 @@ int main() {
     // 2. Replace companion A with companion B while s0 is live (shownSlot).
     //    mapDirectSlot() MUST NOT return stale s0; it must keep s0 pinned and map B into another slot!
     gRegComp = &compB;
-    const int s1 = h.mapDirectSlot(&surf, &linMem);
+    const int s1 = h.mapDirectSlot(&surf, &linMem, h.activeWidth, h.activeHeight);
     assert(s1 >= 0 && s1 != s0 && h.directSlots[s0].compMemory == &compA && h.directSlots[s1].compMemory == &compB);
     assert(gSlotMapped[kExtSmmuSlotBase + s0] != 0u && gSlotMapped[kExtSmmuSlotBase + s1] != 0u);
     assert(compA.refs == 2 && compB.refs == 2);
@@ -505,7 +561,7 @@ int main() {
     h.shownSlot = s1; // s1 live with old layout; s0 is now retired!
     gRegOff = off1 + 0x4000u; gRegTotal = gRegOff + pitch1 * 1088u; compB.len = gRegTotal;
     assert(!h.directSlotMatchesUbwc(h.directSlots[s1]));
-    const int s2 = h.mapDirectSlot(&surf, &linMem);
+    const int s2 = h.mapDirectSlot(&surf, &linMem, h.activeWidth, h.activeHeight);
     assert(s2 >= 0 && s2 != s1 && h.directSlots[s2].ubwc.pixel_offset == gRegOff);
     assert(h.directSlots[s1].compMemory == &compB); // live stale slot s1 kept pinned
 

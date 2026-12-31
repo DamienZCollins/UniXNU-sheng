@@ -38,11 +38,13 @@
 
 extern kmod_info_t g_kernel_kmod_info;
 extern "C" {
-// ThermalProbe.cpp: [0] stage (2: sampled), [1] samples; the hottest sensor of each group at the last sample.
+// ThermalProbe.cpp: [0] stage (2: sampled). Read temperatures from its completed snapshot.
 extern volatile uint32_t native_thermal_info[9] __attribute__((weak_import));
-extern volatile int32_t native_thermal_now[THERMAL_GROUPS] __attribute__((weak_import));
+bool sheng_thermal_group_snapshot(ShengThermalGroupSnapshot *) __attribute__((weak_import));
 extern volatile int32_t native_battery_stats[16] __attribute__((weak_import));
+extern volatile int32_t native_battery_raw[10] __attribute__((weak_import));
 extern volatile int32_t native_charger_stats[16] __attribute__((weak_import));
+int32_t sheng_battery_temp_age_ms(int32_t) __attribute__((weak_import));
 // Weak default (0) so static kernel linking succeeds when no sleep-state publisher is linked;
 // overridden automatically by a strong definition (e.g. ShengSleep.cpp) when present.
 volatile uint32_t sheng_system_sleeping __attribute__((weak)) = 0;
@@ -65,7 +67,7 @@ IOLock *gLock;
 thermal_level_state gLevel;
 thermal_level_ext_state gExt;
 thermal_level_use gUse;
-uint64_t gLastAbs, gMinIntervalAbs;
+uint64_t gLastAbs, gMinIntervalAbs, gLastSleepEpoch;
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 constexpr uint64_t kIopmClearHoldNs = 10ull * NSEC_PER_SEC;
 int32_t gIopmNotifiedVal = -1;
@@ -77,7 +79,7 @@ volatile uint32_t gOverTempSent = 0;
 void notifyThermalRootDomain(unsigned level) {
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
     IOPMrootDomain *root = IOService::getPMRootDomain();
-    if (!root || !gLock) return;
+    if (!root || !gLock || __atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE)) return;
     const uint32_t rawIopm = thermal_level_iopm_warning(level);
     uint64_t nowNs = 0;
     absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
@@ -143,29 +145,37 @@ void notifyThermalRootDomain(unsigned level) {
 // The level now. Called with gLock held.
 unsigned currentLevel(bool sampleProbe) {
     const uint64_t now = mach_absolute_time();
+    if (__atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE)) return gLevel.level;
     if (gLevel.rounds && now - gLastAbs < gMinIntervalAbs) return gLevel.level;
     gLastAbs = now;
+    if (sampleProbe && sheng_thermal_sample) sheng_thermal_sample();
+    ShengThermalGroupSnapshot snap = {};
+    const bool have = sheng_thermal_group_snapshot && sheng_thermal_group_snapshot(&snap);
     uint64_t nowNs = 0;
-    absolutetime_to_nanoseconds(now, &nowNs);
-    int32_t groups[THERMAL_GROUPS];
-    for (unsigned g = 0; g < THERMAL_GROUPS; ++g) groups[g] = THERMAL_NONE;
-    bool sampled = false;
-    uint32_t samples = 0;
-    if (&native_thermal_info[0] && &native_thermal_now[0]) {
-        if (sampleProbe && sheng_thermal_sample) sheng_thermal_sample();
-        sampled = native_thermal_info[0] == 2;
-        samples = native_thermal_info[1];
-        if (sampled) for (unsigned g = 0; g < THERMAL_GROUPS; ++g) groups[g] = native_thermal_now[g];
+    absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
+    const bool sampled = have && snap.sample_ns <= nowNs && nowNs - snap.sample_ns <= 2000000000ull;
+    if (sampled && snap.sleep_epoch != gLastSleepEpoch) {
+        gLastSleepEpoch = snap.sleep_epoch;
+        gExt.crit_active = 0;
     }
     thermal_level_ext_input extIn = {THERMAL_NONE, THERMAL_NONE, nowNs};
     if (&native_battery_stats[0]) {
-        extIn.batt_mc = thermal_level_batt_mc_from_stats(
-            native_battery_stats[0], native_battery_stats[5], native_battery_stats[4]);
+        const int32_t raw = native_battery_stats[4], flags = native_battery_stats[5];
+        const int32_t age = sheng_battery_temp_age_ms ? sheng_battery_temp_age_ms(raw) : -1;
+        // Match the pack freshness bounds used by ShengTorch, including the slower battery-only poll.
+        if (age >= 0 && age <= ((flags & 2) ? 25000 : 80000))
+            extIn.batt_mc = thermal_level_batt_mc_from_stats(native_battery_stats[0], flags, raw);
     }
     if (&native_charger_stats[0]) {
         extIn.charger_level = thermal_level_charger_from_stats(native_charger_stats[10]);
+        // The charger can stop reporting its throttle level after detach. Require a current
+        // pack sample, an explicit valid USB-offline reply and the debounced offline state.
+        if (extIn.charger_level == THERMAL_NONE && extIn.batt_mc != THERMAL_NONE &&
+            &native_battery_raw && (native_battery_raw[7] & (1u << 7)) && native_charger_stats[0] == 0 &&
+            !(native_battery_stats[5] & 2)) extIn.charger_level = 0;
     }
-    const unsigned level = thermal_level_step_multi(&gLevel, &gExt, groups, sampled, samples, &extIn);
+    const unsigned level = thermal_level_step_multi_groups(
+        &gLevel, &gExt, snap.groups, sampled, snap.sample_count, &extIn, snap.partial);
     __atomic_store_n(&sheng_thermal_pressure_level, level, __ATOMIC_RELEASE);
     return level;
 }
@@ -289,7 +299,8 @@ extern "C" void sheng_thermal_level_probe(void) {
 #endif
     __atomic_store_n(&sheng_thermal_pressure_level, THERMAL_LEVEL_NOMINAL, __ATOMIC_RELEASE);
     // Without readings there is nothing to say: the level stays unwritten, as without this file.
-    if (!sheng_thermal_sample || !&native_thermal_info[0] || !&native_thermal_now[0] || (native_thermal_info[0] != 1 && native_thermal_info[0] != 2)) {
+    if (!sheng_thermal_sample || !sheng_thermal_group_snapshot || !&native_thermal_info[0] ||
+        (native_thermal_info[0] != 1 && native_thermal_info[0] != 2)) {
         native_thermal_level_state = -1;
         return;
     }

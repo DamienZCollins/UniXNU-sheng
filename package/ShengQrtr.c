@@ -33,6 +33,7 @@ static const QcomPdDomain kDomainsAls[] = {
 };
 
 extern void sheng_als_attach(void) __attribute__((weak_import));
+extern void sheng_als_link_down(void) __attribute__((weak_import));
 extern int sheng_als_enabled(void) __attribute__((weak_import));
 extern void sheng_tftp_attach(void) __attribute__((weak_import));
 extern void sheng_fastrpc_start(void) __attribute__((weak_import));
@@ -112,6 +113,7 @@ static void linkState(void *context, int up)
         native_qrtr_stats[0] = 2;
         qcom_qrtr_start(&gQrtr);
     } else {
+        if (&sheng_als_link_down) sheng_als_link_down();
         native_qrtr_stats[11]++;
         native_qrtr_stats[0] = 1;
     }

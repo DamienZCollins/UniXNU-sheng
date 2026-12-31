@@ -42,6 +42,8 @@ extern "C" {
 #define AR_MOD_PCM_DEC 0x07001005u
 #define AR_MOD_I2S_SINK 0x0700100Au
 #define AR_MOD_CODEC_DMA_SOURCE 0x07001024u
+/* Linux v6.18 sound/soc/qcom/qdsp6/audioreach.h, MODULE_ID_DISPLAY_PORT_SINK. */
+#define AR_MOD_DISPLAY_PORT_SINK 0x07001069u
 
 #define AR_SG_PLAY 0x4001u
 #define AR_SG_SPEAKER 0x4005u
@@ -127,7 +129,8 @@ uint32_t ar_get_cfg(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t tok
  * address is within the region represented by handle, aligned to 8 bytes. */
 uint32_t ar_oob_command(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token,
                         uint32_t opcode, uint64_t address, uint32_t handle, uint32_t bytes);
-/* One module in the local ADSP AMDB, using GET_CFG to port 3. No load or graph changes. */
+/* One module in the local ADSP AMDB, using GET_CFG to port 3. No graph or LOAD command.
+ * The firmware may temporarily open a dynamic library to read its version. */
 uint32_t ar_amdb_module_version(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, uint32_t module_id);
 
 /* Answers own their bytes; parameter offsets index payload[], never the receive buffer. */

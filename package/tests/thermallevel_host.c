@@ -70,11 +70,12 @@ static void test_levels(void) {
   assert(s.highest == THERMAL_LEVEL_TRAPPING && s.level == THERMAL_LEVEL_NOMINAL);
   // never sleeping, whatever the inputs
   assert(step(&s, 204700, 204700, 204700, 204700) == THERMAL_LEVEL_TRAPPING);
-  // a sensor that stops reading while it holds a level lets go of it at once and does not come back holding it
+  // A missing sensor cannot clear its previous trips. Re-entry uses the original hysteresis.
   assert(step(&s, 45000, 45000, 96000, 40000) == THERMAL_LEVEL_HEAVY);
-  assert(step(&s, 45000, 45000, THERMAL_NONE, 40000) == THERMAL_LEVEL_NOMINAL);
-  assert(s.mc[2] == THERMAL_NONE && s.crossed[2] == 0);
-  assert(step(&s, 45000, 45000, 93500, 40000) == THERMAL_LEVEL_MODERATE);       // 93.5 without history is one trip, not two
+  assert(step(&s, 45000, 45000, THERMAL_NONE, 40000) == THERMAL_LEVEL_HEAVY);
+  assert(s.mc[2] == THERMAL_NONE && s.crossed[2] == 2);
+  assert(step(&s, 45000, 45000, 93500, 40000) == THERMAL_LEVEL_HEAVY);
+  assert(step(&s, 45000, 45000, 87900, 40000) == THERMAL_LEVEL_NOMINAL);
   // no readings at all
   assert(step(&s, THERMAL_NONE, THERMAL_NONE, THERMAL_NONE, THERMAL_NONE) == THERMAL_LEVEL_NOMINAL);
   // groups that are not inputs change nothing
@@ -95,13 +96,15 @@ static void test_stale(void) {
   // the count stands still: two more rounds use the readings (another sampler may have been at work), then they are old
   assert(thermal_level_step(&s, groups, 1, 1) == THERMAL_LEVEL_HEAVY);
   assert(thermal_level_step(&s, groups, 1, 1) == THERMAL_LEVEL_HEAVY);
-  assert(thermal_level_step(&s, groups, 1, 1) == THERMAL_LEVEL_NOMINAL && s.stale == 2);
-  assert(thermal_level_step(&s, groups, 1, 1) == THERMAL_LEVEL_NOMINAL && s.stale == 3);
-  assert(s.crossed[0] == 0 && s.mc[0] == THERMAL_NONE);
+  assert(thermal_level_step(&s, groups, 1, 1) == THERMAL_LEVEL_HEAVY && s.stale == 2);
+  assert(thermal_level_step(&s, groups, 1, 1) == THERMAL_LEVEL_HEAVY && s.stale == 3);
+  assert(s.crossed[0] == 2 && s.mc[0] == THERMAL_NONE);
   // the count moves again
   groups_set(groups, 93500, 50000, 50000, 40000);
-  assert(thermal_level_step(&s, groups, 1, 2) == THERMAL_LEVEL_MODERATE && s.mc[0] == 93500);
-  assert(s.highest == THERMAL_LEVEL_HEAVY && s.changes == 3 && s.rounds == 7);
+  assert(thermal_level_step(&s, groups, 1, 2) == THERMAL_LEVEL_HEAVY && s.mc[0] == 93500);
+  assert(s.highest == THERMAL_LEVEL_HEAVY && s.changes == 1 && s.rounds == 7);
+  groups_set(groups, 40000, 50000, 50000, 40000);
+  assert(thermal_level_step(&s, groups, 1, 3) == THERMAL_LEVEL_NOMINAL);
 }
 
 static void test_wire(void) {

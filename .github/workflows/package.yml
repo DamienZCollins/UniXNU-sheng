@@ -2,6 +2,16 @@ name: sheng-8gb
 # Run this workflow on the maintenance branch only.
 on:
   workflow_dispatch:
+    inputs:
+      selection:
+        description: Explicit release selection
+        type: choice
+        required: true
+        default: tools
+        options:
+          - tools
+          - maintenance
+          - encoder-experiment
 
 permissions:
   contents: read
@@ -19,12 +29,21 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
       - name: Test and build the standalone apps without any installation inputs
         run: |
+          python3 scripts/check-sheng-release.py
+          python3 scripts/check-companion-pins.py
+          python3 scripts/check-sheng-apple-host.py
+          python3 scripts/check-maintenance-verify.py
+          python3 scripts/check-maintenance-wifi.py
           python3 scripts/check-sheng-desk-host.py
           python3 scripts/check-sheng-power-host.py
           bash tools/sheng-desk/build.sh "$RUNNER_TEMP/apps"
           bash tools/sheng-power/build.sh "$RUNNER_TEMP/apps"
+          python3 scripts/package-sheng-tools.py "$RUNNER_TEMP/apps/Sheng-Tools.zip"
       - uses: actions/upload-artifact@v4
         with:
           name: sheng-apps
@@ -33,9 +52,9 @@ jobs:
           path: |
             ${{ runner.temp }}/apps/Sheng-Desk.zip
             ${{ runner.temp }}/apps/Sheng-Power.zip
+            ${{ runner.temp }}/apps/Sheng-Tools.zip
   build:
-    # With no configured recipient the independent app job can still run.
-    if: github.repository == 'DamienZCollins/UniXNU-sheng' && github.ref == 'refs/heads/sheng-8g-v112-aks-defaults-20261231' && vars.SHENG_BOOT_RECIPIENT != ''
+    if: github.repository == 'DamienZCollins/UniXNU-sheng' && github.ref == 'refs/heads/sheng-8g-v112-aks-defaults-20261231' && (inputs.selection == 'maintenance' || inputs.selection == 'encoder-experiment')
     runs-on: macos-26-intel
     timeout-minutes: 180
     env:
@@ -78,6 +97,10 @@ jobs:
         run: |
           python3 device/scripts/check-maintenance-boot.py
           python3 device/scripts/check-maintenance-slots.py
+          python3 device/scripts/check-sheng-slots.py
+          python3 device/scripts/check-sheng-slot-repair.py
+          python3 device/scripts/check-sheng-recovery.py
+          python3 device/scripts/check-sheng-trial.py --efi
       - name: Verify the existing installation seed before building
         env:
           SHENG_SEED_URL: ${{ secrets.SHENG_SEED_URL }}
@@ -122,24 +145,53 @@ jobs:
           python3 scripts/check-battery-host.py
           python3 scripts/check-charge-thermal-host.py
           python3 scripts/check-thermal-level-host.py
+          python3 scripts/check-thermal-policy-host.py
+          python3 scripts/check-cpufreq-snapshot-host.py
+          python3 scripts/check-gpu-dcvs-policy-host.py
+          python3 scripts/check-sheng-slot-observer-host.py
           python3 scripts/check-power-policy-host.py
           python3 scripts/check-maintenance-sample.py
           python3 scripts/check-sheng-frame-timing.py
           python3 scripts/check-wifi-association.py
+          python3 scripts/check-wifi-control.py
+          python3 scripts/check-wifi-join-scan-host.py
+          python3 scripts/check-wifi-log-export-host.py
           python3 scripts/check-wifi-worker-host.py
+          python3 scripts/check-wifi-eap-host.py
+          python3 scripts/check-wifi-awdl-resume-host.py
+          python3 scripts/check-bluetooth-coex-host.py
           python3 scripts/check-pmic-queue-host.py
           python3 scripts/check-panel-rate-host.py
           python3 scripts/check-sheng-dp-host.py
+          python3 scripts/check-sheng-rotation-host.py
+          python3 scripts/check-sheng-pen-host.py
+          python3 scripts/check-sheng-pen-service-host.py
+          python3 scripts/check-sheng-usb-host.py
+          python3 scripts/check-sheng-sleep-host.py --armcpu ../UniXNU/drivers/ArmCpu
+          python3 scripts/check-sheng-telemetry-host.py
+          python3 scripts/check-sheng-torch-host.py
+          python3 scripts/check-sheng-camera-host.py
+          python3 scripts/check-qcom-iris-encoder-optin.py
           python3 scripts/check-maintenance-diag.py
           python3 scripts/check-charger-auth-host.py
           python3 scripts/check-sheng-sleep-callbacks-host.py
           python3 scripts/check-audio-enhancement-host.py
+          python3 scripts/check-audio-lifecycle-host.py
+          python3 scripts/check-audio-mic-host.py
           python3 scripts/check-audio-client-host.py
           python3 scripts/check-audio-command-host.py
       - name: Build and verify sheng macOS 27.3 16K 8 GiB
         env:
           GITHUB_TOKEN: ${{ github.token }}
-        run: bash device/scripts/build-maintenance.sh "$RUNNER_TEMP/data.dbr" "$RUNNER_TEMP/verified"
+          SELECTION: ${{ inputs.selection }}
+        run: |
+          set -euo pipefail
+          case "$SELECTION" in
+            maintenance) set -- ;;
+            encoder-experiment) set -- --encoder ;;
+            *) exit 2 ;;
+          esac
+          bash device/scripts/build-maintenance.sh "$RUNNER_TEMP/data.dbr" "$RUNNER_TEMP/verified" "$@"
       - name: Encrypt the verified boot, build record and checksum for the owner
         shell: bash
         run: |

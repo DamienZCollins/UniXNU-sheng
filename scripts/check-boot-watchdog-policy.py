@@ -5,6 +5,9 @@ from pathlib import Path
 root=Path(__file__).resolve().parents[1];out=root/'build/cpu-desktop/watchdog-policy';out.mkdir(parents=True,exist_ok=True)
 s=(root/'package/BootWatchdogPolicy.c').read_text();body=s[s.index('static const char policy'):]
 prefix=r'''
+#if !defined(__APPLE__)
+#define _GNU_SOURCE
+#endif
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -15,6 +18,11 @@ prefix=r'''
 #define strlcat k_strlcat
 static size_t k_strlcat(char *d,const char *s,size_t n){size_t dl=strnlen(d,n),sl=strlen(s);if(dl==n)return n+sl;size_t c=sl<n-dl-1?sl:n-dl-1;memcpy(d+dl,s,c);d[dl+c]=0;return dl+sl;}
 #include <fcntl.h>
+#if !defined(__APPLE__)
+#include <sys/types.h>
+typedef uintptr_t user_addr_t;
+typedef ssize_t user_ssize_t;
+#endif
 #define open k_open
 #define write k_write
 #define mkdir k_mkdir
@@ -123,4 +131,4 @@ int main(void){
 subprocess.run(['clang','-std=c11','-DXNU_TARGET_OS_OSX=1','-Wall','-Wextra','-Werror','-O1','-g','-fsanitize=address,undefined',str(out/'test_osx.c'),'-o',str(out/'test_osx')],check=True,timeout=45)
 subprocess.run([str(out/'test_osx')],check=True,timeout=10)
 (out/'report.json').write_text(json.dumps(dict(passed=True,source_body_sha256=hashlib.sha256(body.encode()).hexdigest(),syscalls_substituted=True,hardware_policy_accepted=False),indent=2)+'\n')
-print('PASS: production policy initializer; opt-in gate, exact content, ownership/mode checks, no overwrite, partial-write/close failures, marker and cleanup')
+print('PASS: production policy initializer; opt-in gate, exact content, ownership/mode checks, policy replacement, partial-write/close failures, marker and cleanup')

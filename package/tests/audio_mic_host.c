@@ -4,6 +4,7 @@
 #include <math.h>
 #include <stdio.h>
 #include "../../hal/ShengAudioMic.h"
+#include "ShengAudioRoute.h"
 
 int main(void)
 {
@@ -53,6 +54,50 @@ int main(void)
     assert(miss == 1);
     for (int i = 0; i < 4; ++i) assert(out[i] == 0.0f);
 
-    printf("audio mic host tests: latency, gain curve, wrap-around, saturation and underrun silence verified\n");
+    /* Requests before the oldest retained frame cannot alias newer audio. */
+    miss = sheng_mic_read_frames(ring, 8, 14, 1, 4, 4, 1.0f, out);
+    assert(miss && out[0] == 0 && out[1] == 0 && out[2] == -0.25f && out[3] == 0.125f);
+    assert(sheng_mic_read_frames(ring, 8, 14, 1, UINT64_MAX - 2, 6, 1.0f, out));
+    for (int i = 0; i < 6; ++i) assert(out[i] == 0.0f);
+    assert(sheng_mic_read_frames(ring, 8, 14, 1, 6, 4, NAN, out));
+    for (int i = 0; i < 4; ++i) assert(out[i] == 0.0f);
+
+    ShengMicGate gate = {0};
+    for (int v = INT16_MIN; v <= INT16_MAX; ++v) assert(sheng_audio_gate_sample(&gate, (int16_t)v, 0) == v);
+    for (int i = 0; i < 4800; ++i) assert(sheng_audio_gate_sample(&gate, 80, 1) <= 80);
+    assert(sheng_audio_gate_sample(&gate, -80, 1) == -20);
+    for (int i = 0; i < 240; ++i) assert(sheng_audio_gate_sample(&gate, INT16_MIN, 1) < 0);
+    assert(!gate.attenuation && gate.hold == 5759);
+    for (int i = 0; i < 5759; ++i) assert(sheng_audio_gate_sample(&gate, 50, 1) == 50);
+    for (int i = 0; i < 4800; ++i) (void)sheng_audio_gate_sample(&gate, 20, 1);
+    assert(gate.attenuation == 4800);
+    for (int i = 0; i < 240; ++i) (void)sheng_audio_gate_sample(&gate, 20, 0);
+    assert(!gate.attenuation && !gate.hold);
+
+    /* Arbitrary switch points and full-scale inputs. No overshoot or sudden
+     * full-scale reversal, including mid-ramp changes. */
+    const uint32_t angles[] = {0, 90, 180, 270, 511, 180, 0};
+    uint32_t mix = 0;
+    int prev = INT16_MAX;
+    for (unsigned n = 0; n < sizeof angles / sizeof *angles; ++n) {
+        for (unsigned i = 0; i < ShengAudioSwapFrames; ++i) {
+            int16_t stereo[] = {INT16_MAX, INT16_MIN};
+            sheng_audio_rotate(&mix, stereo, 1, angles[n]);
+            assert(stereo[0] - prev <= 69 && prev - stereo[0] <= 69);
+            prev = stereo[0];
+        }
+        assert(mix == sheng_audio_swap_target(angles[n]));
+        if (angles[n] == 180) assert(prev == INT16_MIN);
+        else if (angles[n] == 90 || angles[n] == 270) assert(prev == 0);
+        else assert(prev == INT16_MAX);
+    }
+    for (unsigned i = 0; i < 50000; ++i) {
+        int16_t stereo[] = {21000, -7000};
+        const uint32_t before = mix;
+        sheng_audio_rotate(&mix, stereo, 1, angles[i / 321 % 7]);
+        assert(mix <= before + 1 && before <= mix + 1 && mix <= ShengAudioSwapFrames);
+        assert(stereo[0] >= -7000 && stereo[0] <= 21000 && stereo[1] >= -7000 && stereo[1] <= 21000);
+    }
+    printf("audio mic host tests: gain, wrap, stale frames, quiet gate and rotation ramps verified\n");
     return 0;
 }

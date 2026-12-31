@@ -27,13 +27,29 @@ static inline int sheng_thermal_snapshot_fresh(
     return (sample_ns - now_ns) <= 100000000ull;
 }
 
+/* GPU DCVS keeps an existing derating on loss of the probe. Only a complete
+ * group can restore boost eligibility or release an earlier temperature cap. */
+struct sheng_gpu_thermal_sample {
+    int32_t mc;
+    uint32_t pressure;
+};
+
+static inline int sheng_gpu_thermal_update(struct sheng_gpu_thermal_sample *last,
+                                          const ShengThermalBoostSnapshot *sample, uint64_t now_ns)
+{
+    if (!sample || !sheng_thermal_snapshot_fresh(sample->sample_count, sample->sample_ns, now_ns, 2000000000ull))
+        return 0;
+    last->pressure = sample->pressure_level;
+    const int partial = (sample->over_any & THERMAL_PARTIAL_GROUP(THERMAL_GROUP_GPU)) != 0;
+    last->mc = thermal_limit_reading(last->mc, sample->gpu_mc, partial);
+    return !partial && sample->gpu_mc != THERMAL_NONE;
+}
+
 /* Update DDR/mem-thermal hysteresis state (ACK kalama-thermal.dtsi ddr0-config: trip 90 C, clear < 85 C). */
 static inline void sheng_thermal_mem_update(int *active, int32_t mem_mc)
 {
-    if (!active) return;
-    if (mem_mc == THERMAL_NONE) {
-        *active = 0;
-    } else if (mem_mc >= 90000) {
+    if (!active || mem_mc == THERMAL_NONE) return;
+    if (mem_mc >= 90000) {
         *active = 1;
     } else if (mem_mc < 85000) {
         *active = 0;
@@ -789,8 +805,9 @@ static inline unsigned sheng_gpu_thermal_cap_level(
         static const int32_t kTrips[3] SHENG_THERMAL_RO_CONST = {88000, 92000, 96000};
         static const uint8_t kTierCap[4] SHENG_THERMAL_RO_CONST = {8u, 7u, 6u, 4u};
         static const int32_t kHyst = 2000;
-        unsigned tier = 0u;
+        unsigned tier = st->tier <= 3u ? st->tier : 3u;
         if (gpu_mc != THERMAL_NONE) {
+            tier = 0u;
             for (unsigned t = 0u; t < 3u; ++t) {
                 const int32_t thr = st->tier > t ? kTrips[t] - kHyst : kTrips[t];
                 if (gpu_mc < thr) break;

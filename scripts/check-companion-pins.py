@@ -58,12 +58,23 @@ def main() -> int:
     assert len(sm8550_feed) == 1 and SHA_RE.fullmatch(sm8550_feed[0]), 'invalid feeds.toml sm8550 commit'
     assert lock['source']['sm8550']['commit'] == sm8550_feed[0], 'feeds.toml and unixnu.lock sm8550 mismatch'
 
-    # Verify both workflows check out device before refs, read companion-pins.toml,
-    # never fall back to floating "main", and wire uefi_ref dynamically.
+    # The maintenance job has no branch discovery or per-run source override.
+    # The upstream lab job resolves paired feature branches for its own use.
     for wf_rel in ('.github/workflows/package.yml', '.github/workflows/macos-lab.yml'):
         wf = (ROOT / wf_rel).read_text(encoding='utf-8')
         assert 'device/configs/companion-pins.toml' in wf, f'{wf_rel}: missing companion-pins.toml read'
         assert 'echo "main"' not in wf, f'{wf_rel}: must not fall back to floating main'
+        if wf_rel.endswith('/package.yml'):
+            assert wf.index('path: device') < wf.index('id: pins') < wf.index('device/configs/companion-pins.toml')
+            assert 'resolve_ref' not in wf and 'git ls-remote' not in wf
+            assert "sha = pins[name]['commit']" in wf and "re.fullmatch('[0-9a-f]{40}', sha)" in wf
+            assert "print(f'{name}={sha}')" in wf
+            assert wf.count('ref: ') == len(expected), 'Unexpected companion ref or device override'
+            for key, repo in expected.items():
+                selection = 'repository: ' + repo + '\n          ref: ${{ steps.pins.outputs.' + key + ' }}'
+                assert wf.count(selection) == 1, f'{repo} must use its locked commit'
+            continue
+        assert 'UEFI_REF="$PIN_UEFI"' in wf
         assert 'ref: ${{ steps.refs.outputs.uefi_ref }}' in wf, f'{wf_rel}: uefi-sheng must use steps.refs.outputs.uefi_ref'
         idx_dev = wf.index('path: device')
         idx_refs = wf.index('id: refs')

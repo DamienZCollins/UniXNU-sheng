@@ -259,6 +259,7 @@ inline UvcProbeCommit defaultProbeCommit()
 
 inline uint32_t computeChunkSize(uint32_t frameOff, uint32_t reqLen, bool *isEof)
 {
+    if (reqLen > kMaxPayloadBytes) reqLen = kMaxPayloadBytes;
     const uint32_t maxChunk = (reqLen > kHeaderBytes) ? (reqLen - kHeaderBytes) : 0u;
     const uint32_t rem = (frameOff < kFrameBytes) ? (kFrameBytes - frameOff) : 0u;
     const uint32_t payload = (rem < maxChunk) ? rem : maxChunk;
@@ -266,10 +267,12 @@ inline uint32_t computeChunkSize(uint32_t frameOff, uint32_t reqLen, bool *isEof
     return payload;
 }
 
-inline void buildPayloadHeader(uint8_t hdr[12], uint8_t fid, bool isEof, uint32_t framePts, uint16_t sof)
+inline void buildPayloadHeader(uint8_t hdr[12], uint8_t fid, bool isEof, uint32_t framePts, uint16_t sof,
+                               bool error = false)
 {
     hdr[0] = static_cast<uint8_t>(kHeaderBytes);
-    hdr[1] = static_cast<uint8_t>((fid & 1u) | 0x80u | 0x04u | 0x08u | (isEof ? 0x02u : 0x00u));
+    hdr[1] = static_cast<uint8_t>((fid & 1u) | 0x80u | 0x04u | 0x08u |
+                                   (isEof || error ? 0x02u : 0x00u) | (error ? 0x40u : 0u));
     memcpy(hdr + 2, &framePts, 4);
     memcpy(hdr + 6, &framePts, 4);
     memcpy(hdr + 10, &sof, 2);

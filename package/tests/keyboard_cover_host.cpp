@@ -120,6 +120,24 @@ int main() {
     reports.clear(); reportSenders.clear(); descriptors.clear();
 #endif
     auto cover = new ShengKeyboardCover; CHECK(cover->start(&provider));
+#if NATIVE_COVER_POINTER
+    CHECK(cover->boolProperties.at("ShengCoverAttached"));
+    sheng_keyboard_cover_enable(cover, false);
+    CHECK(cover->boolProperties.at("ShengCoverAttached"));
+    CHECK(!cover->boolProperties.at("ShengCoverInputEnabled"));
+    sheng_keyboard_cover_presence(cover, false);
+    CHECK(!cover->boolProperties.at("ShengCoverAttached"));
+    sheng_keyboard_cover_enable(cover, true);
+    CHECK(!cover->boolProperties.at("ShengCoverAttached"));
+    CHECK(cover->boolProperties.at("ShengCoverInputEnabled"));
+    sheng_keyboard_cover_presence(cover, true);
+    CHECK(cover->boolProperties.at("ShengCoverAttached"));
+    CHECK(cover->trackpadDevice() && !cover->trackpadDevice()->boolProperties.count("ShengCoverAttached"));
+#else
+    sheng_keyboard_cover_presence(cover, false);
+    CHECK(!cover->boolProperties.count("ShengCoverAttached"));
+    CHECK(!cover->boolProperties.count("ShengCoverInputEnabled"));
+#endif
     unsigned allocated = allocations;
     const uint8_t key[9] = {5, 2, 0, 4, 0, 0, 0, 0, 0}, consumer[3] = {6, 0xe9, 0};
     for (unsigned i = 0; i < 1000; ++i) {cover->submit(key, sizeof key); cover->submit(consumer, sizeof consumer);}

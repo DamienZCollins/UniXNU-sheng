@@ -18,6 +18,13 @@ enum kb_link_event {KbLinkNone, KbLinkAttached, KbLinkDetached, KbLinkInterrupte
 // announced_at: when the cover was last taken as announced (attach, resume, announced again); interruptions: since boot.
 struct kb_link {uint8_t attached, interrupted; uint32_t announced_at, interruptions;};
 
+// The HID service remains registered while a cover is absent. A late data
+// frame must never re-press keys after the controller has released them.
+static inline int kb_link_accepts_input(const struct kb_link *l, int pending, unsigned cycle, int sleeping)
+{
+    return l && l->attached && !l->interrupted && !pending && !cycle && !sleeping;
+}
+
 // state: Wn8030.h's Wn8030Frame.attached (1 the cover is on, 0 it is off, -1 a state in between); now_ms may wrap.
 static inline enum kb_link_event kb_link_report(struct kb_link *l, int state, uint32_t now_ms)
 {

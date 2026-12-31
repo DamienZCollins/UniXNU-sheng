@@ -9,10 +9,12 @@ typedef struct {
     int console_ready;  /* expected running sheng governor and battery service */
     int pack_age_supported, pack_stale, pack_valid, pack_centi;
     int usb_valid, usb_milli;
-    int source_known, external, charging;
+    int source_known, external, charging, capacity_known;
     int hot, pressure;  /* independent of the UI mode */
     int cpu_busy_pm;
     int cpu_live, cpu_power; /* most recent governor snapshot */
+    int cpu_temp_valid, gpu_temp_valid, mem_temp_valid;
+    int cpu_mc, gpu_mc, mem_mc, soc_incomplete;
     int observed;
     unsigned int tick;  /* nonzero only for a valid USB reading */
 } PowerSample;
@@ -88,6 +90,7 @@ static int power_mode_confirmed(PowerSample s) {
 
 static PowerSample power_parse(const char *charge, const char *cpu, int mode) {
     PowerSample s = {0};
+    s.soc_incomplete = 1;
     s.mode = mode >= 0 && mode <= 2 ? mode : -1;
     s.pressure = s.cpu_busy_pm = s.cpu_power = -1;
     long long x = 0, y = 0, z = 0, flags = 0;
@@ -114,6 +117,11 @@ static PowerSample power_parse(const char *charge, const char *cpu, int mode) {
     /* The battery snapshot can retain a previous USB state after a failed
      * poll. Require BmUsbOnline and the matching current charger record. */
     if (!value_in(charge,"battery-raw:","valid",16,&z)) return s;
+    /* Older drivers may report 0 when both capacity sources failed. The
+     * current driver reports -1. Neither permits a mode change. */
+    const unsigned int gauges = 15u << 13; /* BmGauge1Remaining through BmGauge2Full */
+    s.capacity_known = value_in(charge,"battery:","pct",10,&x) && x >= 0 && x <= 100 &&
+                       ((z & (1u << 2)) || (z & gauges) == gauges);
     s.source_known = ((flags & 2) || !(flags & (4 | 8))) &&
                      (z & (1u<<7)) && value_in(charge,"charger:","on",10,&x) &&
                      x == !!(flags & 2);
@@ -148,8 +156,34 @@ static PowerSample power_parse(const char *charge, const char *cpu, int mode) {
     }
     /* Advisory UI limits only. Do not reprogram any charging thresholds. */
     if (s.pack_valid && s.pack_centi >= 4200) s.hot = 1;
-    s.console_ready = s.pack_valid && power_mode_confirmed(s);
+    s.console_ready = s.pack_valid && s.capacity_known && power_mode_confirmed(s);
     return s;
+}
+
+/* Never synthesize a zero-degree reading from a missing domain. Use the
+ * higher of governor pressure and the sensor snapshot while they converge. */
+static inline void power_soc(PowerSample *s, const char *row) {
+    long long age,pressure,over,v;
+    s->cpu_temp_valid=s->gpu_temp_valid=s->mem_temp_valid=0;
+    s->soc_incomplete=1;
+    if (!row || !value_in(row,"version=1","age_ms",10,&age) || age<0 || age>1000 ||
+        !value_in(row,"version=1","pressure",10,&pressure) || pressure<0 || pressure>4 ||
+        !value_in(row,"version=1","over",10,&over) || over<0 || over>1) {
+        if (!s->pressure) s->pressure=-1;
+        return;
+    }
+    if (pressure>s->pressure) s->pressure=(int)pressure;
+    if (pressure>=2 || over) s->hot=1;
+    if (value_in(row,"version=1","cpu_mc",10,&v) && v>=-40000 && v<=150000) {
+        s->cpu_mc=(int)v; s->cpu_temp_valid=1;
+    }
+    if (value_in(row,"version=1","gpu_mc",10,&v) && v>=-40000 && v<=150000) {
+        s->gpu_mc=(int)v; s->gpu_temp_valid=1;
+    }
+    if (value_in(row,"version=1","mem_mc",10,&v) && v>=-40000 && v<=150000) {
+        s->mem_mc=(int)v; s->mem_temp_valid=1;
+    }
+    s->soc_incomplete=!(s->cpu_temp_valid && s->gpu_temp_valid && s->mem_temp_valid);
 }
 
 /* The USB timer advances every 2s on external power. A gap, failed
@@ -174,16 +208,16 @@ static void power_freshness(PowerSample *s, ChargeClock *clock, double now) {
     s->usb_valid = clock->advanced;
 }
 
-static int can_switch(PowerSample s, int target) {
+static inline int can_switch(PowerSample s, int target) {
     if (!s.console_ready || !s.source_known || s.hot || !s.pack_valid || s.pack_centi <= 0 || s.mode == target) return 0;
     if (target == 1) return 1;
-    return target == 0 && s.mode == 1 && s.pressure == 0 &&
+    return target == 0 && s.mode == 1 && s.pressure == 0 && !s.soc_incomplete &&
            (!s.external || (s.usb_valid && s.usb_milli <= 55000));
 }
 
 enum { PowerTimedOut = -1, PowerWaiting, PowerConfirmed };
 
-static int power_confirmation(PowerSample s, int target, double elapsed) {
+static inline int power_confirmation(PowerSample s, int target, double elapsed) {
     if (elapsed < 0 || elapsed >= 12.0) return PowerTimedOut;
     return power_mode_confirmed(s) && s.mode == target ? PowerConfirmed : PowerWaiting;
 }

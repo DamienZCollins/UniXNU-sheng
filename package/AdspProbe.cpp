@@ -31,6 +31,7 @@ extern "C" {
 #include "QcomSmem.h"
 #include "QcomSmp2p.h"
 #include "ShengAdsp.h"
+#include "ShengRotation.h"
 int sheng_fw_open(const char *path, void **handle, uint64_t *size);
 void sheng_qrtr_start(void);
 int sheng_fw_read(void *handle, uint64_t offset, void *to, size_t length);
@@ -57,7 +58,7 @@ constexpr uint32_t kPasAdsp = 1, kPasDtb = 36, kRemotePid = 2, kItemIn = 443, kI
 constexpr uint32_t kItemGlinkDesc = 478, kItemGlinkTx = 479, kItemGlinkRx = 480, kGlinkFifo = 0x4000;
 constexpr uint32_t kSpiIpcc = 229, kSpiRsc = 5;
 constexpr uint32_t kFatal = 1u << 0, kReady = 1u << 1, kHandover = 1u << 2;
-constexpr uint32_t kEvSmp2p = 1, kEvGlink = 2, kEvAop = 4, kEvRsc = 8, kEvSend = 16;
+constexpr uint32_t kEvSmp2p = 1, kEvGlink = 2, kEvAop = 4, kEvRsc = 8, kEvSend = 16, kEvOrientation = 32;
 constexpr unsigned kClients = 5, kQueue = 32;
 
 struct Window {IOMemoryMap *map; volatile uint8_t *va;};
@@ -657,15 +658,20 @@ void adspThread(void *, wait_result_t) {
     survey();
     stage(StSurveyed);
     if (mode < 2 || !start() || !startGlink()) return;
-    // From here on the thread only answers doorbells and client sends; with nothing pending it sleeps without a deadline, except while
-    // a send waits for an intent or FIFO room (then it looks again every second).
+    // QRTR state is confined to this thread. Only a live orientation lease
+    // (or pending disable) needs a deadline when the send queue is empty.
+    bool orientation = sheng_orientation_service() != 0;
     for (;;) {
         bool pending = false;
         for (unsigned i = 0; i < gClientCount; ++i) pending |= gClients[i].count != 0;
-        service(waitEvents(pending ? 1000 : 3600u * 1000u) | (pending ? kEvSend : 0));
+        const uint32_t events = waitEvents(pending || orientation ? 1000 : 3600u * 1000u);
+        service(events | (pending ? kEvSend : 0));
+        if (orientation || (events & kEvOrientation)) orientation = sheng_orientation_service() != 0;
     }
 }
 }  // namespace
+
+extern "C" void sheng_orientation_wake(void) { wake(kEvOrientation); }
 
 extern "C" ShengAdspChannel *sheng_adsp_channel(const char *name, uint32_t intent_size, uint32_t intent_count, int initiator,
                                                 const ShengAdspClient *client, void *context) {

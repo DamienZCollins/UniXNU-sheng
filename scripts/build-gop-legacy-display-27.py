@@ -595,6 +595,11 @@ print(f'HID: {len(hid_bindings)} original IOHIDDevice bindings, vtables {hid_vta
 # headers as NativeHidInput/KeyboardCover and PAC-verified against scripts/hid-event-service-<BUILD>.json.
 ALS_HID_ABI_PATH = Path(__file__).resolve().with_name(f'hid-event-service-{BUILD}.json')
 HAS_ALS_HID = MACOS and ALS_HID_ABI_PATH.is_file()
+maintenance_build = bool(os.environ.get('SHENG_MAINTENANCE_COMMIT'))
+if maintenance_build:
+    require(HAS_ALS_HID and BUILD == '26C5035r' and paired,
+            'Maintenance requires the 26C5035r display and HID service profiles')
+has_pen_hid = False
 if HAS_ALS_HID:
     ALS_HID_DIR = OUT / 'als-hid'
     ALS_HID_DIR.mkdir(exist_ok=True)
@@ -624,6 +629,7 @@ if HAS_ALS_HID:
         'typedef double IOHIDFloat;\n'
         'enum {\n'
         '    kIOHIDEventTypeNULL = 0,\n'
+        '    kIOHIDEventTypeDigitizer = 11,\n'
         '    kIOHIDEventTypeAmbientLightSensor = 12,\n'
         '};\n'
         'enum {\n'
@@ -649,35 +655,57 @@ if HAS_ALS_HID:
         i += 1
     als_hid_command += ['-Oz', '-I', str(ROOT / 'kits/sheng'), '-I', str(ALS_HID_DIR / 'include')]
     run(als_hid_command, cwd=r['directory'])
-    als_hid_raw = (ALS_HID_DIR / 'ShengAlsHidService.o').read_bytes()
-    als_hid_found = object_symbols(als_hid_raw)
-    als_hid_vtables = [n for n, _, k in als_hid_found if n.startswith('__ZTV') and k != 1 and '9MetaClassE' not in n]
+    pen_hid_src = ROOT / 'kits/sheng/ShengPenHidService.cpp'
+    has_pen_hid = BUILD == '26C5035r'
+    if has_pen_hid:
+        require(pen_hid_src.is_file() and int(als_hid_abi['collection_slide'], 16) == slide,
+                'Expected the paired pen implementation and IOHIDFamily ABI')
+        for symbol in ('__ZN10IOHIDEvent14digitizerEventEyjjbjiiiiiij',
+                       '__ZN10IOHIDEvent15setIntegerValueEjij', '__ZN10IOHIDEvent13setFixedValueEjij',
+                       '__ZN10IOHIDEvent11appendChildEPS_'):
+            require(int(als_hid_abi['bindings'].get(symbol, '0'), 16) != 0, f'Missing pen binding {symbol}')
+        pen_hid_command = [
+            str(pen_hid_src) if x == str(ROOT / 'kits/sheng/ShengAlsHidService.cpp') else
+            str(ALS_HID_DIR / 'ShengPenHidService.o') if x == str(ALS_HID_DIR / 'ShengAlsHidService.o') else
+            str(ALS_HID_DIR / 'ShengPenHidService.d') if x == str(ALS_HID_DIR / 'ShengAlsHidService.d') else x
+            for x in als_hid_command
+        ]
+        run(pen_hid_command, cwd=r['directory'])
     als_hid_bindings = {n: int(v, 16) + slide for n, v in als_hid_abi['bindings'].items()}
     als_by_div = {}
     for idx, (_, d) in enumerate(als_hid_slots):
         als_by_div.setdefault(d, []).append(idx)
-    als_slot_of = {}
-    for vt_name in als_hid_vtables:
-        for idx, entry in enumerate(object_vtable(als_hid_raw, als_hid_found, vt_name, len(als_hid_slots))):
-            if entry and '17IOHIDEventService' in entry[0]:
-                require(als_slot_of.setdefault(entry[0], idx) == idx, f'{entry[0]}: one slot in ShengAlsHidService vtable')
-    for name in sorted({n for n, _, k in als_hid_found if k == 1 and ('17IOHIDEventService' in n)} - set(als_hid_bindings)):
-        if name in als_slot_of:
-            slot = als_slot_of[name]
-        else:
-            matches = als_by_div.get(discriminator(name[1:]), [])
-            require(len(matches) == 1, f'{name}: one original IOHIDEventService slot with its discriminator')
-            slot = matches[0]
-        require(slot not in als_hid_pure, f'{name}: not an abstract original slot')
-        als_hid_bindings[name] = als_hid_slots[slot][0] + slide
-    for vt_name in als_hid_vtables:
-        entries = object_vtable(als_hid_raw, als_hid_found, vt_name, len(als_hid_slots))
-        require(all(entries), f'{vt_name}: at least the {len(als_hid_slots)} IOHIDEventService entries')
-        for idx, (name, word) in enumerate(entries):
-            require(word >> 63 and word >> 48 & 1 and word >> 49 & 3 == 0 and (word >> 32) & 0xffff == als_hid_slots[idx][1],
-                    f'{vt_name} slot {idx} ({name}) signed with the original diversity {als_hid_slots[idx][1]:#x}')
-            if '17IOHIDEventService' in name:
-                require(als_hid_bindings.get(name) == als_hid_slots[idx][0] + slide, f'{vt_name} slot {idx} ({name}) is the original entry')
+    als_hid_vtables = []
+    ev_svc_objs = [('ShengAlsHidService', ALS_HID_DIR / 'ShengAlsHidService.o')]
+    if has_pen_hid:
+        ev_svc_objs.append(('ShengPenHidService', ALS_HID_DIR / 'ShengPenHidService.o'))
+    for svc_stem, obj_path in ev_svc_objs:
+        obj_raw = obj_path.read_bytes()
+        obj_found = object_symbols(obj_raw)
+        vtables = [n for n, _, k in obj_found if n.startswith('__ZTV') and k != 1 and '9MetaClassE' not in n]
+        als_slot_of = {}
+        for vt_name in vtables:
+            for idx, entry in enumerate(object_vtable(obj_raw, obj_found, vt_name, len(als_hid_slots))):
+                if entry and '17IOHIDEventService' in entry[0]:
+                    require(als_slot_of.setdefault(entry[0], idx) == idx, f'{entry[0]}: one slot in {svc_stem} vtable')
+        for name in sorted({n for n, _, k in obj_found if k == 1 and ('17IOHIDEventService' in n)} - set(als_hid_bindings)):
+            if name in als_slot_of:
+                slot = als_slot_of[name]
+            else:
+                matches = als_by_div.get(discriminator(name[1:]), [])
+                require(len(matches) == 1, f'{name}: one original IOHIDEventService slot with its discriminator')
+                slot = matches[0]
+            require(slot not in als_hid_pure, f'{name}: not an abstract original slot')
+            als_hid_bindings[name] = als_hid_slots[slot][0] + slide
+        for vt_name in vtables:
+            entries = object_vtable(obj_raw, obj_found, vt_name, len(als_hid_slots))
+            require(all(entries), f'{vt_name}: at least the {len(als_hid_slots)} IOHIDEventService entries')
+            for idx, (name, word) in enumerate(entries):
+                require(word >> 63 and word >> 48 & 1 and word >> 49 & 3 == 0 and (word >> 32) & 0xffff == als_hid_slots[idx][1],
+                        f'{vt_name} slot {idx} ({name}) signed with the original diversity {als_hid_slots[idx][1]:#x}')
+                if '17IOHIDEventService' in name:
+                    require(als_hid_bindings.get(name) == als_hid_slots[idx][0] + slide, f'{vt_name} slot {idx} ({name}) is the original entry')
+        als_hid_vtables += vtables
     ALS_HID_DATA = {'__ZN17IOHIDEventService10gMetaClassE', '__ZTV17IOHIDEventService'}
     als_text, als_addrs = '.text\n.p2align 2\n', ''
     for name, va in sorted(als_hid_bindings.items()):
@@ -696,7 +724,12 @@ if HAS_ALS_HID:
     run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_ShengAlsHidService.cpp',
          ALS_HID_DIR / 'ShengAlsHidService.o', als_hid_late])
     input_objects += [als_hid_late, ALS_HID_DIR / 'als-hid-bindings.o', ALS_HID_DIR / 'als-hid-addresses.o']
-    print(f'HID ALS: {len(als_hid_bindings)} original IOHIDEventService bindings, vtables {als_hid_vtables} match the original diversities')
+    if has_pen_hid:
+        pen_hid_late = ALS_HID_DIR / 'ShengPenHidService.late.o'
+        run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_ShengPenHidService.cpp',
+             ALS_HID_DIR / 'ShengPenHidService.o', pen_hid_late])
+        input_objects.append(pen_hid_late)
+    print(f'HID EventServices: {len(als_hid_bindings)} original bindings, vtables {als_hid_vtables} match the original diversities')
 # The iPadOS 17 board drivers, unchanged: CPU frequency, WiFi, audio DSP (and the battery manager on it), speaker and microphone,
 # brightness, battery and panel timing. Their classes derive from xnu's own (IOService, IOUserClient, IOPMPowerSource), so the native
 # kernel flags give them the kernel's ABI. Classes registered late leave __mod_init_func; their probes run the initializers.
@@ -717,11 +750,22 @@ USE_NATIVE_IOA2_AUDIO = (not MACOS) and (IOA2 / 'include/NativeIOA2Audio.h').is_
 USE_UPSTREAM_QCOM_DEVAUTH = False
 board_objects = []
 audio_extra = ('-DSHENG_NATIVE_IOA2_AUDIO=1', '-I', str(IOA2 / 'include')) if USE_NATIVE_IOA2_AUDIO else ()
+wifi_owner = ''
+wifi_extra = ('-I', str(WIFI / 'include'))
+if maintenance_build:
+    wifi_service = json.loads((ROOT.parent / 'runtime/wifi-service.json').read_bytes())
+    wifi_owner = wifi_service.get('cdhash', '')
+    require(wifi_service.get('target') == 'macos27' and wifi_service.get('built') is True and
+            wifi_service.get('sheng_open_join') is True and wifi_service.get('sheng_external_eap_adapter') is True and
+            wifi_service.get('external_eap_default') is False and
+            len(wifi_owner) == 40 and all(c in '0123456789abcdef' for c in wifi_owner),
+            'Expected the signed native Wi-Fi service report before compiling the board')
+    wifi_extra += (f'-DSHENG_WIFI_OWNER_CDHASH="{wifi_owner}"',)
 dpu9_extra = ('-I', str(ROOT / 'drivers/GopFramebuffer'), '-I', str(ROOT / 'kits/Sm8550Platform'))
 if paired:
     # Compile both translation units against the same optional capabilities.
     dpu9_extra = ('-I', str(frontend), '-DSHENG_DPU_PHYSICAL_DISPLAY=1', *dpu9_extra)
-for stem, extra in [('CpuFreqProbe', ()), ('ThermalProbe', ()), ('BoardClock', ()), ('GpuMemoryPool', ()), ('WifiProbe', ('-I', str(WIFI / 'include'))),
+for stem, extra in [('CpuFreqProbe', ()), ('ThermalProbe', ()), ('BoardClock', ()), ('GpuMemoryPool', ()), ('WifiProbe', wifi_extra),
                     ('WifiAwdl', ('-I', str(WIFI / 'include'))),
                     ('BluetoothProbe', ('-I', str(BLUETOOTH / 'include'), '-I', str(ROOT / 'kits/Sm8550Platform'))),
                     ('AdspProbe', ()), ('ShengFastRpc', ('-Oz',)), ('AudioProbe', audio_extra),
@@ -729,7 +773,8 @@ for stem, extra in [('CpuFreqProbe', ()), ('ThermalProbe', ()), ('BoardClock', (
                     ('ShengDpu9Backend', dpu9_extra), ('ShengDp', ('-Oz',)),
                     ('BatteryProbe', ()), ('KeyboardProbe', ()),
                     *((('QcomDevAuth', ()),) if USE_UPSTREAM_QCOM_DEVAUTH else ()),
-                    ('ShengPowerPolicy', ()), ('ShengSleep', ()), ('ShengLed', ()), ('FingerprintProbe', ('-Oz',)),
+                    ('ShengPowerPolicy', ()), ('ShengSleep', ()), ('ShengLed', ()),
+                    *((('ShengTorch', ('-Oz',)),) if MACOS else ()), ('FingerprintProbe', ('-Oz',)),
                     # The keyboard cover's token from the devauth application in QTEE (keyboard=1, keyboard-auth): macOS builds only
                     # (on iPadOS 27 the cover still locks after 7 requests), with its three C layers below.
                     *([('ShengDevauthProbe', ())] if (MACOS and not USE_UPSTREAM_QCOM_DEVAUTH) else []),
@@ -738,7 +783,10 @@ for stem, extra in [('CpuFreqProbe', ()), ('ThermalProbe', ()), ('BoardClock', (
                                                         'kits/Sm8550Platform') for x in ('-I', str(ROOT / d))))]:
     compile_cpp(KITS / (stem + '.cpp'), board_dir / (stem + '.o'), extra)
     board_objects.append(board_dir / (stem + '.o'))
-for stem, extra in [('WifiNet', ('-I', str(WIFI / 'include'))), ('AppleARMBacklight', ()), ('ShengBattery', ('-Oz',)), ('ShengAudioService', ()), ('ThermalLevel', ())]:
+wifi_net_flags = ('-I', str(WIFI / 'include'))
+if maintenance_build and MACOS and BUILD == '26C5035r':
+    wifi_net_flags += ('-DSHENG_WIFI_NATIVE_EAP=1',)
+for stem, extra in [('WifiNet', wifi_net_flags), ('AppleARMBacklight', ()), ('ShengBattery', ('-Oz',)), ('ShengAudioService', ()), ('ThermalLevel', ())]:
     compile_cpp(KITS / (stem + '.cpp'), board_dir / (stem + '.o'), extra)
     run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', f'--globalize-symbol=__GLOBAL__sub_I_{stem}.cpp',
          board_dir / (stem + '.o'), board_dir / (stem + '.late.o')])
@@ -807,9 +855,17 @@ if maintenance_commit:
             'The maintenance stamp requires macOS 27.3 with 16K pages and 8 GB')
     require(len(maintenance_commit) == 40 and all(c in '0123456789abcdef' for c in maintenance_commit),
             'Expected a full sheng source commit')
+    requested_encoder = os.environ.get('UNIXNU_QCOM_IRIS_ENABLE_ENCODER', '0')
+    require(requested_encoder in ('0','1'), 'Invalid video experiment')
     compile_c(KITS / 'ShengMaintenanceId.c', board_dir / 'ShengMaintenanceId.o', 'bsd/DEVELOPMENT/kern_exec.o.json',
-              extra=(f'-DSHENG_MAINTENANCE_COMMIT="{maintenance_commit}"',))
+              extra=(f'-DSHENG_MAINTENANCE_COMMIT="{maintenance_commit}"',
+                     f'-DSHENG_MAINTENANCE_ENCODER={requested_encoder}'))
     board_objects.append(board_dir / 'ShengMaintenanceId.o')
+if MACOS:
+    slot_flags = ('-Oz',) if maintenance_commit else ('-Oz','-DSHENG_SLOT_DISABLED=1')
+    compile_c(KITS / 'ShengSlotObserver.c', board_dir / 'ShengSlotObserver.o',
+              'bsd/DEVELOPMENT/kern_exec.o.json', extra=slot_flags)
+    board_objects.append(board_dir / 'ShengSlotObserver.o')
 board_objects += [Path(line.split(' ', 1)[1]) for line in run(['python3', ROOT / 'scripts/build-ath12k-wifi.py', WIFI, board_dir / 'ath12k-wifi'],
                                                                     text=True).splitlines() if line.startswith('OBJ ')]
 board_objects += [Path(line.split(' ', 1)[1]) for line in run(['python3', ROOT / 'scripts/build-qca-bluetooth.py', BLUETOOTH,
@@ -911,7 +967,11 @@ for i in range(xhci_abi.get('base_slots', 168), len(xhci_slots)):
 xhci_header += f'}};\nstatic_assert(sizeof(AppleUSBXHCI)=={xhci_abi["instance_size"]},"Original controller instance size");\n'
 (USB_OUT / 'OriginalUsbXhciABI.h').write_text(xhci_header)
 usb_flags = ('-I', str(USB_OUT), '-I', str(USB), '-I', str(KITS))
-compile_cpp(USB / 'QcomDwc3.cpp', USB_OUT / 'QcomDwc3.o', usb_flags)
+usb_source = USB / 'QcomDwc3.cpp'
+if MACOS and BUILD == '26C5035r':
+    from sheng_usb_phy import stage_phy
+    usb_source = stage_phy(USB, KITS / 'usb/restore-usb3.patch', USB_OUT)
+compile_cpp(usb_source, USB_OUT / 'QcomDwc3.o', usb_flags)
 compile_cpp(KITS / 'UsbProbe.cpp', USB_OUT / 'UsbProbe.o', usb_flags)
 usb_raw = (USB_OUT / 'QcomDwc3.o').read_bytes()
 usb_found = object_symbols(usb_raw)
@@ -978,35 +1038,62 @@ IRIS = Path(os.environ.get('QCOM_IRIS_DIR') or
             (ROOT / 'drivers/QcomIris' if (ROOT / 'drivers/QcomIris').is_dir() else DEVICE / 'drivers/QcomIris'))
 require((IRIS / 'include/QcomIrisDevice.h').exists() and (IRIS / 'kernel/VtParavirt.cpp').exists(), 'QcomIris module directory')
 IRIS_OUT = board_dir / 'qcom-iris'
+iris_mode = os.environ.get('UNIXNU_QCOM_IRIS_ENABLE_ENCODER', '0')
+require(iris_mode in ('0', '1'), 'UNIXNU_QCOM_IRIS_ENABLE_ENCODER must be 0 or 1')
+iris_encoder = iris_mode == '1'
+require(not iris_encoder or (MACOS and BUILD == '26C5035r' and PAGE_SIZE == 16384),
+        'QcomIris encoder requires macOS 27.3 (26C5035r) with 16 KiB pages')
+require(not any('QCOM_IRIS_ENABLE_ENCODER' in value for value in r['arguments']),
+        'Unexpected encoder define in inherited C++ flags')
 IRIS_OUT.mkdir(parents=True, exist_ok=True)
 input_objects += [Path(line.split(' ', 1)[1]) for line in run(['python3', ROOT / 'scripts/build-qcom-iris.py', IRIS, IRIS_OUT / 'c',
     '--tree', ROOT], text=True).splitlines() if line.startswith('OBJ ')]
+iris_c_report = json.loads((IRIS_OUT / 'c/report.json').read_text())
+require(iris_c_report.get('encoder_enabled') is iris_encoder, 'QcomIris C/C++ encoder ABI mismatch')
+iris_source = IRIS
+iris_overlay = None
+if iris_encoder:
+    import sheng_video_iris
+    iris_overlay = sheng_video_iris.RENDERED
+    iris_source = (IRIS_OUT / 'c' / iris_overlay).resolve()
+    sheng_video_iris.checked_sources(iris_source, iris_overlay)
+require(iris_c_report.get('overlay_sha256') == iris_overlay, 'QcomIris encoder staging mismatch')
 for stem in ('Sm8550VideoCc', 'Sm8550AppsSmmu'):
     compile_c(ROOT / 'kits/Sm8550Platform' / (stem + '.c'), IRIS_OUT / (stem + '.o'))
     input_objects.append(IRIS_OUT / (stem + '.o'))
-iris_flags = ('-I', str(IRIS / 'include'), '-I', str(IRIS / 'kernel'), '-I', str(IRIS / 'shim'),
+iris_flags = ('-I', str(iris_source / 'include'), '-I', str(iris_source / 'kernel'), '-I', str(iris_source / 'shim'),
               '-I', str(IRIS / 'deps/linux/drivers/media/platform/qcom/iris'), '-I', str(ROOT / 'kits/Sm8550Platform'), '-I', str(ROOT / 'kits/ArmSmmu4K'))
-for src in (KITS / 'VideoProbe.cpp', KITS / 'VideoToolboxProbe.cpp', IRIS / 'kernel/IrisMedia.cpp', IRIS / 'kernel/VtHost.cpp',
-            IRIS / 'kernel/VtParavirt.cpp'):
-    compile_cpp(src, IRIS_OUT / (src.stem + '.o'), iris_flags + ('-Os',))   # native text is short of room
+if iris_encoder:
+    iris_flags += ('-DQCOM_IRIS_ENABLE_ENCODER=1',)
+for src in (KITS / 'VideoProbe.cpp', KITS / 'VideoToolboxProbe.cpp', iris_source / 'kernel/IrisMedia.cpp', iris_source / 'kernel/VtHost.cpp',
+            iris_source / 'kernel/VtParavirt.cpp'):
+    flags = iris_flags + ('-Os',)
+    if iris_encoder and src.stem == 'VtParavirt':
+        # Observe encoder replies at the transport boundary without modifying the pinned component.
+        flags += ('-Dvt_host_client_open=sheng_vt_host_client_open',)
+    compile_cpp(src, IRIS_OUT / (src.stem + '.o'), flags)
 run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_VtParavirt.cpp',
      IRIS_OUT / 'VtParavirt.o', IRIS_OUT / 'VtParavirt.late.o'])
 input_objects += [IRIS_OUT / 'VideoProbe.o', IRIS_OUT / 'VideoToolboxProbe.o', IRIS_OUT / 'IrisMedia.o', IRIS_OUT / 'VtHost.o',
                   IRIS_OUT / 'VtParavirt.late.o']
-print('Video: the iris decoder device and the VideoToolbox host')
+print('Video: QcomIris decoder and VideoToolbox host, encoder', 'opted in' if iris_encoder else 'off')
 CAM = Path(os.environ.get('QCOM_CAMERA_DIR') or
            (ROOT / 'drivers/QcomCamera' if (ROOT / 'drivers/QcomCamera').is_dir() else DEVICE / 'drivers/QcomCamera'))
 HAS_UVC = False
 if (CAM / 'include/QcomCamPipeline.h').exists() and (CAM / 'kernel/QcomCameraDarwin.cpp').exists():
     CAM_OUT = board_dir / 'qcom-camera'
     CAM_OUT.mkdir(parents=True, exist_ok=True)
+    use_sheng_uvc = MACOS and BUILD == '26C5035r' and (DEVICE / 'package/ShengVirtualUvc.cpp').exists()
     input_objects += [Path(line.split(' ', 1)[1]) for line in run(['python3', DEVICE / 'scripts/build-qcom-camera.py', CAM, CAM_OUT / 'c',
-        '--tree', ROOT], text=True).splitlines() if line.startswith('OBJ ')]
+        '--tree', ROOT, *(['--sheng-uvc'] if use_sheng_uvc else [])], text=True).splitlines() if line.startswith('OBJ ')]
     cam_flags = ('-I', str(CAM / 'include'), '-I', str(CAM / 'kernel'), '-Oz')
-    compile_cpp(CAM / 'kernel/QcomCameraDarwin.cpp', CAM_OUT / 'QcomCameraDarwin.o', cam_flags)
+    if use_sheng_uvc:
+        cam_flags += ('-I', str(DEVICE / 'package'))
+    cam_source = CAM_OUT / 'c/QcomCameraDarwin.cpp' if use_sheng_uvc else CAM / 'kernel/QcomCameraDarwin.cpp'
+    compile_cpp(cam_source, CAM_OUT / 'QcomCameraDarwin.o', cam_flags)
     compile_cpp(KITS / 'CameraProbe.cpp', CAM_OUT / 'CameraProbe.o', cam_flags)
     input_objects += [CAM_OUT / 'QcomCameraDarwin.o', CAM_OUT / 'CameraProbe.o']
-    if MACOS and BUILD == '26C5035r' and (DEVICE / 'package/ShengVirtualUvc.cpp').exists():
+    if use_sheng_uvc:
         import importlib.util
         uvc_spec = importlib.util.spec_from_file_location('build_sheng_uvc', DEVICE / 'scripts/build-sheng-uvc.py')
         uvc_mod = importlib.util.module_from_spec(uvc_spec)
@@ -1019,6 +1106,9 @@ if (CAM / 'include/QcomCamPipeline.h').exists() and (CAM / 'kernel/QcomCameraDar
         print('Camera: SM8550 Titan 780 CAMSS + pure-kernel Virtual UVC 1.1 (default on; cam=0 disables)')
     else:
         print('Camera: SM8550 Titan 780 CAMSS dual-camera driver (gated by cam=1)')
+if maintenance_build:
+    require(HAS_UVC and has_pen_hid and usb_source != USB / 'QcomDwc3.cpp',
+            'Maintenance requires the UVC, pen and USB PHY paths')
 print(f'USB: {len(usb_bindings)} original bindings, {usb_vt} and {xhci_vt} match the original diversities')
 # macOS: the board's Ethernet controller en0 (ShengEthernet.cpp), an IOEthernetController of the original IONetworkingFamily compiled with
 # the macOS SDK's public family headers (after the kernel's own, so only IOKit/network comes from there). Its vtable must be the
@@ -1231,10 +1321,15 @@ sources = [ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp', ROOT / 'driv
            ROOT / 'scripts' / ABI_PATH.name, keystore_source, KITS / 'AksDiagExport.h',
            ROOT / 'drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp',
            ROOT / 'drivers/AppleKeyStoreState/NativeKeyStoreIdentityFile.h',
+           ROOT / 'drivers/AppleKeyStoreState/NativeKeyStoreKeybagFile.h',
+           ROOT / 'drivers/AppleKeyStoreState/NativeKeyStoreKeybag.h',
            ROOT / f'scripts/hid-device-{BUILD}.json', hid_probe]
 if maintenance_commit:
     sources.append(KITS / 'ShengMaintenanceId.c')
+if MACOS:
+    sources += [KITS / 'ShengSlotObserver.c', KITS / 'ShengSlotObserver.h', KITS / 'BootTime.h']
 sources += [KITS / name for name in ('CpuFreqProbe.cpp', 'CpuFreqSnapshot.h', 'ThermalPolicy.h', 'ThermalProbe.h', 'ThermalProbe.cpp', 'ThermalLevel.h', 'ThermalLevel.cpp', 'GpuPowerProbe.cpp', 'GpuDcvsPolicy.h', 'GpuIfpc.h', 'GpuLlcc.h')]
+sources += [KITS / 'ShengPenAdvertising.h', KITS / 'ShengPenBle.h', KITS / 'display/ShengDpu9Warmth.h']
 sources += [KITS / name for name in ('BluetoothProbe.cpp', 'BluetoothFirmware.h', 'BluetoothHciTrace.h', 'WcnPower.h')]
 sources += [KITS / name for name in ('AudioProbe.cpp', 'ShengAudioReach.c', 'ShengAudioReach.h', 'ShengGpr.c', 'ShengGpr.h',
             'ShengAudioStream.h', 'ShengAudioOob.h', 'ShengCs35l43.c', 'ShengCs35l43.h', 'ShengStockFallbackEq.h',
@@ -1249,7 +1344,8 @@ for directory in ('include', 'src', 'shim', 'out/linux'):
     sources += sorted((BLUETOOTH / directory).rglob('*.h'))
 sources += [ROOT / 'kits/Sm8550Platform' / name for name in ('Sm8550GeniUart.h', 'Sm8550QupDma.h',
             'dpu/Sm8550Dpu9Catalog.h', 'dpu/Sm8550Dpu9Planes.h', 'dpu/Sm8550Dpu9Color.h', 'dpu/Sm8550Dpu9Sync.h')]
-sources += [KITS / 'VideoProbe.cpp', KITS / 'VideoToolboxProbe.cpp', ROOT / 'scripts/build-qcom-iris.py', IRIS / 'tools/source-lock.json',
+sources += [KITS / 'VideoProbe.cpp', KITS / 'VideoToolboxProbe.cpp', KITS / 'ShengVideoEncoder.h',
+            ROOT / 'scripts/build-qcom-iris.py', IRIS / 'tools/source-lock.json',
             ROOT / 'kits/Sm8550Platform/Sm8550VideoCc.c', ROOT / 'kits/Sm8550Platform/Sm8550AppsSmmu.c']
 if (CAM / 'include/QcomCamPipeline.h').exists() and (CAM / 'kernel/QcomCameraDarwin.cpp').exists():
     sources += [KITS / 'CameraProbe.cpp', DEVICE / 'scripts/build-qcom-camera.py']
@@ -1260,8 +1356,10 @@ if (CAM / 'include/QcomCamPipeline.h').exists() and (CAM / 'kernel/QcomCameraDar
     for directory in ('include', 'kernel', 'src'):
         sources += sorted((CAM / directory).rglob('*.h')) + sorted((CAM / directory).glob('*.cpp'))
 sources += [Path(name) for name in json.loads((IRIS_OUT / 'c/report.json').read_text())['source']]
+if iris_encoder:
+    sources += [ROOT / 'scripts/sheng_video_iris.py', ROOT / 'scripts/sheng_video_iris.patch', KITS / 'ShengVideoControl.inc']
 for directory in ('include', 'kernel', 'src', 'shim'):
-    sources += sorted((IRIS / directory).rglob('*.h')) + sorted((IRIS / directory).glob('*.cpp'))
+    sources += sorted((iris_source / directory).rglob('*.h')) + sorted((iris_source / directory).glob('*.cpp'))
 sources += [KITS / name for name in ('SmmuBypass.h', 'AppsSmmuLock.h', 'UsbProbe.cpp', 'AppleARMBacklight.cpp',
             'ShengDisplayStandby.cpp', 'ShengDisplayStandby.h', 'ShengPanelPower.cpp', 'ShengPanelPower.h',
             'ShengPanelRate.cpp', 'ShengPanelRate.h',
@@ -1270,19 +1368,25 @@ sources += [KITS / name for name in ('SmmuBypass.h', 'AppsSmmuLock.h', 'UsbProbe
             'ShengDscPps.h', 'ShengDpu9Backend.cpp', 'ShengDp.cpp', 'ShengDp.h', 'ShengDpCore.h', 'ShengQmpDpTables.h',
             'ShengBattery.cpp', 'ShengBattmgr.c', 'ShengBattmgr.h', 'ShengAdc5Gen3.h', 'ShengChargeThermal.h',
             'QcomQrtr.h', 'QcomQrtr.c', 'ShengQrtr.c', 'QcomQshPb.h', 'QcomQshAls.h', 'ShengAls.c',
+            'ShengOrientation.h', 'ShengRotation.h',
+            'ShengPenPower.h', 'TouchPen.h', 'TouchPenStroke.h',
+            'ShengPenHidCore.h', 'ShengPenHidService.h', 'ShengPenHidService.cpp',
             'QcomTftpQrtr.h', 'ShengTftp.c', 'QcomFastrpcProto.h', 'QcomFastrpcListener.h',
             'ShengSensorsVfs.h', 'ShengSensorsRegistryData.h', 'ShengFastRpc.cpp')]
-sources += [KITS / name for name in ('ShengAudioService.cpp', 'ShengAudioAbi.h', 'ShengAudioClient.h', 'ShengSpeakerEffects.h')]
+sources += [KITS / name for name in ('ShengAudioService.cpp', 'ShengAudioAbi.h', 'ShengAudioRoute.h', 'ShengAudioClient.h', 'ShengSpeakerEffects.h')]
 # The secure world call lock of AdspProbe, VideoProbe, GpuPowerProbe and ShengDevauthProbe.
 sources += [KITS / name for name in ('ShengScm.c', 'ShengScm.h')]
 sources += [KITS / name for name in ('KeyboardCover.cpp', 'KeyboardProbe.cpp', 'KeyboardService.h', 'KeyboardTrace.h', 'KeyboardLink.h',
             'TouchLid.h', 'LidClamshell.h', 'ShengPowerPolicy.cpp', 'ShengPowerPolicy.h', 'ShengPowerBus.h',
             'ShengSleep.cpp', 'ShengSleep.h', 'ShengLed.cpp', 'ShengLed.h', 'FingerprintProbe.cpp', 'ShengFingerprint.h',
+            'ShengTorch.cpp', 'ShengTorch.h', 'WifiJoinHistory.h', 'WifiJoinScan.h', 'WifiJoinScanCfg.inc',
             'QcomTeeWire.h', 'Wn8030.c', 'Wn8030.h', 'GeniI2c.c', 'GeniI2c.h')]
 if USE_UPSTREAM_QCOM_DEVAUTH:
     sources += [KITS / 'QcomDevAuth.cpp']
 sources += [KITS / name for name in ('WifiAwdl.cpp', 'WifiAwdl.h', 'WifiAwdlCore.h', 'WifiAwdlIoucRing.h', 'WifiLogExport.h')]
-sources += [ROOT / 'scripts/build-ath12k-wifi.py', WIFI / 'include/nw_p2p_awdl.h', WIFI / 'src/nw_mainline.c']
+sources += [KITS / 'WifiEnterprise.h', DEVICE / 'scripts/sheng_wifi_eap.py']
+sources += sorted((KITS / 'wifi').glob('ShengWifiEap*'))
+sources += [DEVICE / 'scripts/sheng_wifi_join.py', ROOT / 'scripts/build-ath12k-wifi.py', WIFI / 'include/nw_p2p_awdl.h', WIFI / 'src/nw_mainline.c']
 if not MACOS:
     sources += [KITS / 'LegacyDisplaySupport27.c']
 if MACOS:
@@ -1291,7 +1395,8 @@ if MACOS:
                                              'ShengDevauth.c', 'ShengDevauth.h')]
     sources += [ROOT / 'drivers/SoftwareAES/NativeAES.cpp', ROOT / 'drivers/SoftwareAES/OriginalAESABI.h',
                 KITS / 'SoftwareAesProbe.cpp', KITS / 'FairPlayIdentity.cpp', KITS / 'FairPlayIdentity.h',
-                KITS / 'ShengExternalDisplay.cpp',
+                KITS / 'ShengExternalDisplay.cpp', KITS / 'ShengEthernet.cpp',
+                Path(__file__).resolve().with_name(f'net-ether-{BUILD}.json'),
                 Path(__file__).resolve().with_name(f'software-aes-{BUILD}.json')]
     if HAS_ALS_HID:
         sources += [KITS / 'ShengAlsHidCore.h', KITS / 'ShengAlsHidService.cpp', ALS_HID_ABI_PATH]
@@ -1301,7 +1406,9 @@ sources += [DEVICE / 'scripts' / name for name in ('prepare-sheng-stock-audio.py
 sources += [Path(item['path']) for item in stock_report['inputs']]
 if stock_manifest:
     sources += [Path(stock_manifest).resolve()]
-sources += [USB / 'QcomDwc3.cpp', USB / 'QcomEusb2Phy.h', USB / 'QcomQmpUsb3.h', USB / 'QcomUcsi.h', ROOT / f'scripts/usb-xdci-{BUILD}.json', ROOT / f'scripts/usb-xhci-{BUILD}.json']
+sources += [USB / 'QcomDwc3.cpp', USB / 'QcomDwc3Sleep.h', USB / 'QcomEusb2Phy.h', USB / 'QcomQmpUsb3.h', USB / 'QcomUcsi.h', ROOT / f'scripts/usb-xdci-{BUILD}.json', ROOT / f'scripts/usb-xhci-{BUILD}.json']
+if usb_source != USB / 'QcomDwc3.cpp':
+    sources += [usb_source, DEVICE / 'scripts/sheng_usb_phy.py', KITS / 'usb/restore-usb3.patch']
 
 
 if paired:
@@ -1317,7 +1424,10 @@ def source_name(path):
 
 
 (OUT / 'build-report.json').write_text(json.dumps(dict(
-    page_size=PAGE_SIZE, sheng_dpu9_frontend=paired,
+    page_size=PAGE_SIZE, sheng_dpu9_frontend=paired, qcom_iris_encoder_enabled=iris_encoder,
+    qcom_iris_overlay_sha256=iris_overlay,
+    sheng_pen_hid=has_pen_hid, sheng_uvc=HAS_UVC, sheng_usb_restore=usb_source != USB / 'QcomDwc3.cpp',
+    sheng_wifi_owner=wifi_owner,
     source_sha256={source_name(p): sha(p) for p in sources}, generated_abi_sha256=sha(OUT / 'OriginalLegacyFramebufferABI.h'),
     kernelcache_sha256=abi['kernelcache_sha256'], compiled_object_sha256=sha(obj), archive_sha256=sha(archive),
     bindings={n: hex(v) for n, v in bindings.items()}, virtual_entries=len(slots), owned_entries=owned,

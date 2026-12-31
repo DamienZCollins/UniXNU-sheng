@@ -74,13 +74,15 @@ static inline int32_t thermal_status_mc(uint32_t status)
 }
 
 /* One sensor from up to three reads of its status word, in the order read: the first valid one, otherwise the value two consecutive
- * reads agree on (the later of the two), otherwise none. Returns 1 with *mc set, 0 for none. */
+ * reads agree on (the later of the two), otherwise none. An empty word without VALID and an all-ones word
+ * cannot establish a cold sample. A valid 0 C reading is still accepted. Returns 1 with *mc set, 0 for none. */
 static inline int thermal_pick(const uint32_t *status, unsigned reads, int32_t *mc)
 {
     for (unsigned i = 0; i < reads; ++i)
-        if (status[i] & THERMAL_STATUS_VALID) {*mc = thermal_status_mc(status[i]); return 1;}
+        if (status[i] != UINT32_MAX && (status[i] & THERMAL_STATUS_VALID)) {*mc = thermal_status_mc(status[i]); return 1;}
     for (unsigned i = 1; i < reads; ++i)
-        if ((status[i] & THERMAL_STATUS_TEMP_MASK) == (status[i - 1] & THERMAL_STATUS_TEMP_MASK)) {*mc = thermal_status_mc(status[i]); return 1;}
+        if (status[i] && status[i - 1] && status[i] != UINT32_MAX && status[i - 1] != UINT32_MAX &&
+            (status[i] & THERMAL_STATUS_TEMP_MASK) == (status[i - 1] & THERMAL_STATUS_TEMP_MASK)) {*mc = thermal_status_mc(status[i]); return 1;}
     return 0;
 }
 
@@ -236,18 +238,35 @@ static inline unsigned thermal_row_raw(char *row, unsigned size, unsigned contro
     return n;
 }
 
+/* A partial group still supplies evidence of heat, but cannot establish cooling.
+ * Keep bit zero for hardware threshold flags. Existing admission checks reject either condition. */
+#define THERMAL_SNAPSHOT_OVER 1u
+#define THERMAL_PARTIAL_GROUP(g) (2u << (g))
+
+static inline int32_t thermal_limit_reading(int32_t previous, int32_t current, int partial)
+{
+    return current == THERMAL_NONE || (partial && previous > current) ? previous : current;
+}
+
 /* Consistent thermal snapshot published by ThermalProbe after each completed sample for CPU Turbo admission. */
 typedef struct {
     uint64_t sample_ns;     /* completion timestamp in nanoseconds (mach_absolute_time -> ns) */
     uint32_t period_ms;     /* sampler period in ms (0 if one-shot) */
     uint32_t sample_count;  /* monotonic completed sample counter */
-    uint32_t over_any;      /* non-zero if any TSENS controller reported upper/critical over-temp */
+    uint32_t over_any;      /* THERMAL_SNAPSHOT_OVER and THERMAL_PARTIAL_GROUP bits for CPU/GPU */
     int32_t  cpu_mc[3];     /* hottest millidegrees for d0, d1, d2 (THERMAL_NONE when unavailable) */
     uint32_t lmh_pending[3];/* 0 clear, 1 pending, 2 GIC distributor unmapped/unknown */
     int32_t  gpu_mc;        /* hottest GPU TSENS reading in millidegrees (THERMAL_NONE when unavailable) */
     int32_t  mem_mc;        /* TSENS1 sensor 9 (mem-thermal) in millidegrees (THERMAL_NONE when unavailable) */
     uint32_t pressure_level;/* fused multi-source OSThermalPressureLevel (0..4) from ThermalLevel */
 } ShengThermalBoostSnapshot;
+
+/* The corresponding TSENS groups for pressure fusion, published under the same lock. */
+typedef struct {
+    uint64_t sample_ns, sleep_epoch;
+    uint32_t sample_count, partial;
+    int32_t groups[THERMAL_GROUPS];
+} ShengThermalGroupSnapshot;
 
 /* Effective TSENS sampling period in milliseconds: 0 while the system is sleeping (pause all TSENS MMIO),
  * at least 1000 ms while the display panel is off, otherwise the configured base period. */

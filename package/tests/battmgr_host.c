@@ -129,6 +129,13 @@ int main(void)
     sheng_battmgr_refresh(&b, 1);
     CHECK(run_cycle(&b) == BmFields && asked_battery[1] && asked_battery[5] && asked_battery[11]);
 
+    /* Wake requests a complete cycle. Later fast events must retain it. */
+    sheng_battmgr_refresh(&b, 0);
+    sheng_battmgr_refresh(&b, 1);
+    sheng_battmgr_refresh(&b, 0);
+    CHECK(b.refresh_wanted == 2 && run_cycle(&b) == BmFields - 8);
+    CHECK(run_cycle(&b) == BmFields && !b.refresh_wanted);
+
     /* On a PD charger, charging: 9 V at 2.6 A in, 23 W; then full. */
     battery[0] = 1; usb[0] = 1; usb[6] = 6; usb[1] = 9000000; usb[3] = -2600000; battery[9] = -2400000; battery[20] = 1800;
     sheng_battmgr_refresh(&b, 0);
@@ -202,6 +209,34 @@ int main(void)
     CHECK(s.percent == 1 && s.charge_known && s.critical);
     battery[4] = 180;
 
+    /* An unanswered capacity or an invalid gauge sentinel cannot assert 0% or 100%. */
+    {
+        ShengBattmgr missing;
+        sheng_battmgr_init(&missing);
+        missing.valid = (UINT64_C(1) << BmPresent) | (UINT64_C(1) << BmUsbOnline);
+        missing.value[BmPresent] = 1;
+        sheng_battmgr_snapshot(&missing, &s);
+        CHECK(s.present && !s.charge_known && !s.critical && !s.warn);
+        missing.valid |= (UINT64_C(1) << BmCapacity) | (UINT64_C(1) << BmCurrent);
+        missing.value[BmCurrent] = INT32_MIN;
+        missing.value[BmCapacity] = INT32_MAX;
+        sheng_battmgr_snapshot(&missing, &s);
+        CHECK(!s.charge_known && !s.critical && !s.warn && s.current_ma == -(INT32_MIN / 1000));
+        missing.value[BmCapacity] = -1;
+        sheng_battmgr_snapshot(&missing, &s);
+        CHECK(!s.charge_known && !s.critical && !s.warn);
+        missing.valid |= (UINT64_C(1) << BmGauge1Remaining) | (UINT64_C(1) << BmGauge2Remaining) |
+                         (UINT64_C(1) << BmGauge1Full) | (UINT64_C(1) << BmGauge2Full);
+        missing.value[BmGauge1Remaining] = -1;
+        missing.value[BmGauge1Full] = missing.value[BmGauge2Full] = 4000;
+        missing.value[BmCapacity] = 4200;
+        sheng_battmgr_snapshot(&missing, &s);
+        CHECK(s.charge_known && s.percent == 42 && !s.critical);
+        missing.value[BmCapacity] = 0;
+        sheng_battmgr_snapshot(&missing, &s);
+        CHECK(s.charge_known && s.percent == 0 && s.critical && s.warn);
+    }
+
     /* A timeout skips the field in flight. */
     sheng_battmgr_refresh(&b, 0);
     CHECK(sheng_battmgr_next(&b, request) == 24 && le32(request + 16) == 0);
@@ -268,10 +303,32 @@ int main(void)
     CHECK(sheng_battmgr_receive(&b, reply, 24) == BmAnswer);
     run_cycle(&b); run_cycle(&b);
     sheng_battmgr_keyboard(&b, 1); CHECK(sheng_battmgr_next(&b, request) == 24);
+    answer(request, reply);
     sheng_battmgr_keyboard(&b, 0); sheng_battmgr_timeout(&b);
     CHECK(sheng_battmgr_next(&b, request) == 24 && le32(request + 8) == 0x51 && !le32(request + 20));
-    answer(request, reply); CHECK(sheng_battmgr_receive(&b, reply, 24) == BmAnswer);
+    put32(reply + 16, 0);  /* A late success need not echo the attach payload. */
+    CHECK(sheng_battmgr_receive(&b, reply, 24) == BmIgnored);
+    CHECK(b.keyboard_in_flight == 0 && b.keyboard_acked == -1 && sheng_battmgr_busy(&b));
+    answer(request, reply); CHECK(sheng_battmgr_receive(&b, reply, 24) == BmAnswer && b.keyboard_acked == 0);
     run_cycle(&b); run_cycle(&b);
+
+    /* With no late reply, a retry of the same target resolves the ambiguity.
+     * A pending thermal restriction must go first, even during cover retries. */
+    sheng_battmgr_init(&b);
+    sheng_battmgr_keyboard(&b, 0); CHECK(sheng_battmgr_next(&b, request) == 24);
+    sheng_battmgr_timeout(&b);
+    sheng_battmgr_keyboard(&b, 1); CHECK(sheng_battmgr_next(&b, request) == 24);
+    answer(request, reply);
+    CHECK(sheng_battmgr_receive(&b, reply, 24) == BmIgnored && b.keyboard_acked == -1);
+    sheng_battmgr_timeout(&b);
+    sheng_battmgr_set_fcc_ua(&b, SHENG_BATTMGR_FCC_MIN_UA);
+    CHECK(sheng_battmgr_next(&b, request) == 24 && b.fcc_in_flight == SHENG_BATTMGR_FCC_MIN_UA);
+    put32(reply + 8, SHENG_BATTMGR_OP_BATTERY_SET);
+    put32(reply + 12, SHENG_BATTMGR_PROP_CHARGE_CURRENT);
+    CHECK(sheng_battmgr_receive(&b, reply, 24) == BmAnswer && b.fcc_acked == SHENG_BATTMGR_FCC_MIN_UA);
+    CHECK(sheng_battmgr_next(&b, request) == 24 && b.keyboard_in_flight == 1);
+    answer(request, reply);
+    CHECK(sheng_battmgr_receive(&b, reply, 24) == BmAnswer && b.keyboard_acked == 1);
 
     /* Timeout/error retries are bounded; reads continue and the periodic refresh retries later. */
     sheng_battmgr_init(&b); sheng_battmgr_keyboard(&b, 1);
@@ -366,6 +423,29 @@ int main(void)
     sheng_battmgr_refresh(&b, 1);
     run_cycle(&b);
     CHECK(!b.limit_due && sheng_battmgr_next(&b, request) == 0);
+
+    /* Only current, successful USB samples may authorize an input-limit write.
+     * Simulate a previous live port preserved in charge_known and stale type data. */
+    for (unsigned mode = 0; mode < 8; ++mode) {
+        sheng_battmgr_init(&b);
+        usb[0] = 1; usb[6] = usb[7] = 1; usb[5] = 900000;
+        sheng_battmgr_refresh(&b, 1); run_cycle(&b);
+        CHECK(!b.limit_due && ((b.charge_known >> BmUsbOnline) & 1u));
+        usb[5] = 100000;
+        switch (mode) {
+            case 0: usb[0] = 0; break;
+            case 1: usb[0] = -1; break;
+            case 2: usb[0] = 2; break;
+            case 3: failing_usb = 0; break;
+            case 4: failing_usb = 5; break;
+            case 5: usb[5] = -1; break;
+            case 6: usb[6] = 8; break;
+            case 7: usb[7] = 6; break;
+        }
+        sheng_battmgr_refresh(&b, 0); run_cycle(&b);
+        CHECK(!b.limit_due && sheng_battmgr_next(&b, request) == 0);
+        failing_usb = 0xffffffffu;
+    }
 
     /* Stale/default BmPowerMax (33 W) on CDP or unverified DCP does not override measured V*I; verified PD uses BmPowerMax. */
     board_answers = 1;

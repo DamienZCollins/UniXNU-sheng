@@ -1141,6 +1141,18 @@ extern "C" void sheng_display_standby_sleep_quiesce(void) {
     IOLockUnlock(st->lock);
 }
 
+// PM thread only. A gate in progress, absent worker or timeout is insufficient
+// evidence that the display has stopped using the shared fabric.
+extern "C" bool sheng_display_standby_usb_idle(void) {
+    StandbyState *st = __atomic_load_n(&gState, __ATOMIC_ACQUIRE);
+    if (!st || !st->lock || !st->workerStarted) return false;
+    IOLockLock(st->lock);
+    const bool idle = st->inSystemSleep && st->state == SHENG_DISP_STATE_ASLEEP && st->clocksGated &&
+                      !__atomic_load_n(&gMmioReady, __ATOMIC_ACQUIRE);
+    IOLockUnlock(st->lock);
+    return idle;
+}
+
 extern "C" void sheng_display_standby_wake_async(void) {
     StandbyState *st = __atomic_load_n(&gState, __ATOMIC_ACQUIRE);
     if (!st || !st->lock || !st->workerStarted) return;

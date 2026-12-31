@@ -38,6 +38,8 @@ battery_summary() {
       split($0,parts,";")
       state=parts[2]
       gsub(/^[[:space:]]+|[[:space:]]+$/, "", state)
+      if (source=="AC" && state=="AC attached" && parts[3] ~ /^[[:space:]]*not charging([[:space:]]+present:[[:space:]]+true)?[[:space:]]*$/)
+        state="not charging"
     }
     END {
       if (!source || pct !~ /^[0-9]+$/ || pct+0>100 ||
@@ -61,6 +63,8 @@ sysctl_summary() {
       if (key=="g1" || key=="g2" || (row=="charger-thermal:" && key=="fcc"))
         return split(v,pair,"/")==2 && sint(pair[1]) && sint(pair[2])
       if (key=="enabled" || key=="per_user_not_found") return v ~ /^[01]$/
+      if (row=="aks:" && key=="stage") return v ~ /^[0-3]$/
+      if (row=="aks:" && key=="lock_state") return v ~ /^[0-7]$/
       if (row=="aks:" || row=="[backlight bl_en]" || row=="[touch state]")
         return v ~ /^(0|[1-9][0-9]*)$/ && v+0<=4294967295
       return sint(v)
@@ -80,6 +84,7 @@ sysctl_summary() {
           if (key=="auth" || key=="inhibited" || key=="temp_age_ms" ||
               (row=="charger-thermal:" && key=="fcc")) continue
           if (row=="charger-thermal:" && v=="-999999") v="unknown"
+          if (row=="battery:" && key=="pct" && v=="-1") v="unknown"
           line[row]=line[row] " " key "=" v
         }
         if (!((row,key) in data) && key!="temp_age_ms" && key!="inhibited") bad=1
@@ -117,10 +122,12 @@ sysctl_summary() {
         if (!seen[bat] || !seen[raw] || !seen[chg] || !seen[th]) exit 1
         state=hex(data[bat,"fl"])
         if (data[bat,"st"]!="4" || data[bat,"ans"]+0<=0 || state>31 || state%2!=1) exit 1
-        if (data[bat,"pct"]+0<0 || data[bat,"pct"]+0>100 || data[chg,"on"] !~ /^(-1|0|1)$/) exit 1
+        if (data[bat,"pct"]+0 < -1 || data[bat,"pct"]+0>100 || data[chg,"on"] !~ /^(-1|0|1)$/) exit 1
         external=int(state/2)%2
         if (!external && int(state/4)%4) exit 1
         mask=hex(data[raw,"valid"])
+        has_pct=(int(mask/4)%2 || int(mask/8192)%16==15)
+        if (!has_pct) sub(/ pct=[0-9]+ /," pct=unknown ",line[bat])
         source_known=int(mask/128)%2 && data[chg,"on"]+0==external
         flags=hex(data[chg,"auth"])
         request=int(flags/65536)%256
@@ -132,7 +139,7 @@ sysctl_summary() {
         age=inhibited=status="unknown"
         if (modern) {
           if (data[raw,"temp_age_ms"]+0 < -1 || data[raw,"inhibited"] !~ /^(-1|0|1)$/) exit 1
-          if (data[raw,"inhibited"]+0>=0 && source_known) inhibited=data[raw,"inhibited"]
+          if (data[raw,"inhibited"]+0>=0 && source_known && has_pct && data[bat,"pct"]+0>=0) inhibited=data[raw,"inhibited"]
           # Never derive a positive inhibition from the configured limit.
           # Discard a contradictory snapshot if a publish overlapped the read.
           if (inhibited=="1" && (!external || int(state/4)%2 || !configured || !request ||

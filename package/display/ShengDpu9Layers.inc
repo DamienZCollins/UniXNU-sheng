@@ -69,7 +69,7 @@
     }
     // The compositor can query these on first open. Use the same format
     // limits there, at backend activation, and after a capability downgrade.
-    void publishLayerFormats(bool compression,bool yuv) {
+    void publishLayerFormats(bool compression,bool yuv,bool single=false) {
         constexpr uint64_t kMaxComp=64ULL<<20;
         if(compression) {
             setProperty("IOMFBMaxCompressedSizeInBytes",kMaxComp,64);
@@ -103,13 +103,20 @@
         }
         if(auto *orig=OSDynamicCast(OSDictionary,getProperty("IOMFBScalingLimits"))) {
             if(auto *copy=OSDictionary::withDictionary(orig)) {
-                if(yuv) {
-                    OSNumber *ratio=OSNumber::withNumber(4ULL,32);
-                    yuv=ratio && copy->setObject("YUVLayer_MinScaleFraction",ratio) &&
-                        copy->setObject("YUVLayer_MaxScale",ratio);
-                    OSSafeReleaseNULL(ratio);
+                // The explicit single-plane escape route needs a native-size,
+                // GPU-composed frame. Restore the scaler on later activation.
+                OSNumber *ratio=OSNumber::withNumber(single?1ULL:4ULL,32);
+                if(ratio) {
+                    copy->setObject("RGBLayer_MinScaleFraction",ratio);
+                    copy->setObject("RGBLayer_MaxScale",ratio);
                 }
-                if(!yuv) {
+                if(yuv || single) {
+                    const bool scaled=ratio && copy->setObject("YUVLayer_MinScaleFraction",ratio) &&
+                        copy->setObject("YUVLayer_MaxScale",ratio);
+                    if(!scaled)yuv=false;
+                }
+                OSSafeReleaseNULL(ratio);
+                if(!yuv && !single) {
                     copy->removeObject("YUVLayer_MinScaleFraction");
                     copy->removeObject("YUVLayer_MaxScale");
                 }
@@ -143,8 +150,9 @@
     }
     void publishSingleLayerFallback() {
         publishOneLayer();
-        removeProperty("IOMFBDisableFlip");
-        publishLayerFormats(false,false);
+        // The panel has no hardware rotator, even after a downgrade.
+        setProperty("IOMFBDisableFlip",kOSBooleanTrue);
+        publishLayerFormats(false,false,true);
     }
     void publishMultiLayerProperties() {
         if(!ml)return;

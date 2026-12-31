@@ -172,6 +172,12 @@ int main(void)
     CHECK( sheng_led_should_light(2, 1, 0));
     CHECK(!sheng_led_should_light(2, 0, 1));
     CHECK(!sheng_led_should_light(2, 1, 1));
+    for (unsigned mode = 0; mode <= 2; ++mode)
+        for (unsigned inputs = 0; inputs < 8; ++inputs) {
+            const unsigned sleeping = inputs & 1u, mic = inputs & 2u, camera = inputs & 4u;
+            CHECK(sheng_led_should_light(mode, mic || camera, sleeping) ==
+                  (!sleeping && (mode == 2u || (mode == 0u && (inputs & 6u)))));
+        }
 
     /* 2. Fail-closed verification refusals: EVERY refusal must result in verified=0 and 0 writes. */
     /* 2a. Bad arbiter version (v5 and v8). */
@@ -328,6 +334,9 @@ int main(void)
 """
 
 def main() -> int:
+    worker = (PKG / "ShengLed.cpp").read_text()
+    assert "sheng_led_should_light(mode, mic || camera, sleeping)" in worker
+    assert "__atomic_load_n(&sheng_camera_active, __ATOMIC_ACQUIRE)" in worker
     with tempfile.TemporaryDirectory(prefix="sheng_led_host_") as tmp:
         src = Path(tmp) / "led_host.c"
         exe = Path(tmp) / "led_host"

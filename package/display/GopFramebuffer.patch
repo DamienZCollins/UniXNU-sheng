@@ -377,6 +377,14 @@
              standbyRequested=true;
              displayAwakeConfirmed=false;
              notifyStandbyLocked(true);
+@@ -3662,6 +3674,7 @@
+         if(nlock)IOLockUnlock(nlock);
+     }
+ public:
++#include "ShengPanelCadence.inc"
+     // Called synchronously from NativeGOPPresenter::offer() on this work loop.
+     bool admitGpuOffer() {
+         return isBlankIntentAuthorized() && !panelPowerOff && !systemSleepingNow() && !hasActiveGpuPresenter();
 @@ -3752,6 +3764,7 @@
              StandbySpinGuard lguard(lifecycleLock);
              __atomic_store_n(&lifecycleState,kLifeStopped,__ATOMIC_RELEASE);
@@ -464,6 +472,24 @@
              panelPowerOff=true;standbyRequested=true;displayAwakeConfirmed=false;
              IOLock *lock=standbyNotifyLock();
              if(lock)IOLockLock(lock);
+@@ -4483,13 +4434,14 @@
+     // variable refresh, so vsync-fixed=1 reports the maximum interval equal to the minimum: one fixed rate.
+     bool getRefreshAttributes(uint64_t *words,bool fixed) override {
+         if(!IOMobileFramebufferLegacy::getRefreshAttributes(words,fixed) || !words)return false;
+-        unsigned hz=native_legacy_refresh_hz();
+-        if(hz<=60 || hz>240)return true;
++        const unsigned confirmed=__atomic_load_n(&shengCadence,__ATOMIC_ACQUIRE);
++        const unsigned hz=confirmed?confirmed:native_legacy_refresh_hz();
++        if((!confirmed && hz<=60) || hz>240)return true;
+         unsigned locked=1;PE_parse_boot_argn("vsync-fixed",&locked,sizeof(locked));
+         const uint64_t interval=(1ull<<32)/hz;
+         uint64_t machTime=0;nanoseconds_to_absolutetime(interval*1000000000ull>>32,&machTime);
+         words[0]=interval;words[1]=machTime;
+-        if(fixed || locked==1){words[2]=interval;words[3]=machTime;}
++        if(confirmed || fixed || locked==1){words[2]=interval;words[3]=machTime;}
+         native_legacy_vsync_observed(5,hz);
+         return true;
+     }
 @@ -4522,7 +4472,18 @@
              }
          }
@@ -597,3 +623,29 @@
          native_legacy_swap_validation_observed(accepted,reason,request,firstSurface);
          return accepted;
      }
+@@ -6205,6 +6178,25 @@
+     if(NativeLegacyDisplay *d=__atomic_load_n(&gDirectDisplay,__ATOMIC_ACQUIRE))d->snapshotLocked();
+     IOLockUnlock(lock);
+ }
++// Retain under the same lock used to withdraw the direct display on stop.
++// Release it before taking the work loop gate, then re-check the owner.
++extern "C" bool sheng_legacy_set_cadence(unsigned hz) {
++    IOLock *lock=__atomic_load_n(&gSnapshotLock,__ATOMIC_ACQUIRE);
++    if(!lock)return false;
++    IOLockLock(lock);
++    auto *d=__atomic_load_n(&gDirectDisplay,__ATOMIC_ACQUIRE);
++    if(d)d->retain();
++    IOLockUnlock(lock);
++    if(!d)return false;
++    IOWorkLoop *loop=d->getWorkLoop();
++    const bool ok=loop && loop->runAction([](OSObject *owner,void *rate,void *,void *,void *)->IOReturn {
++        auto *display=static_cast<NativeLegacyDisplay *>(owner);
++        if(display!=__atomic_load_n(&gDirectDisplay,__ATOMIC_ACQUIRE))return kIOReturnNotReady;
++        return display->setShengCadence(*static_cast<unsigned *>(rate))?kIOReturnSuccess:kIOReturnNotReady;
++    },d,&hz)==kIOReturnSuccess;
++    d->release();
++    return ok;
++}
+ IOService *native_legacy_display_allocate(void) {return new NativeLegacyDisplay;}
+ extern "C" bool native_legacy_gpu_offer_admit(void *display) {return display && static_cast<NativeLegacyDisplay *>(display)->admitGpuOffer();}
+ extern "C" void native_legacy_gpu_bind(void *display,IOService *presenter) {if(display && presenter)static_cast<NativeLegacyDisplay *>(display)->bindGpuPresenter(presenter);}

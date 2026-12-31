@@ -40,9 +40,10 @@ static void a_join_under_way_and_a_new_link_keep_the_channel(void)
     CHECK(!sheng_wifi_scan_on_air(&air, ShengWifiLinkUp, 0, true, low, COUNT(low), now));
     CHECK(!sheng_wifi_scan_on_air(&air, ShengWifiLinkUp, SHENG_WIFI_LINK_SETTLE_MS - 1, true, low, COUNT(low), now));
     CHECK(sheng_wifi_scan_on_air(&air, ShengWifiLinkUp, SHENG_WIFI_LINK_SETTLE_MS, true, low, COUNT(low), now));
-    // Nothing is held to answer with: the scan runs, as it did.
-    CHECK(sheng_wifi_scan_on_air(&air, ShengWifiLinkJoining, 0, false, low, COUNT(low), now));
-    CHECK(sheng_wifi_scan_on_air(&air, ShengWifiLinkUp, 0, false, NULL, 0, now));
+    // A missing cache cannot let a competing scan interrupt the join or DHCP.
+    CHECK(!sheng_wifi_scan_on_air(&air, ShengWifiLinkJoining, 0, false, low, COUNT(low), now));
+    CHECK(!sheng_wifi_scan_on_air(&air, ShengWifiLinkUp, 0, false, NULL, 0, now));
+    CHECK(sheng_wifi_scan_on_air(&air, ShengWifiLinkUp, SHENG_WIFI_LINK_SETTLE_MS, false, NULL, 0, now));
 }
 
 static void on_a_settled_link_channels_just_on_the_air_are_not_scanned_again(void)

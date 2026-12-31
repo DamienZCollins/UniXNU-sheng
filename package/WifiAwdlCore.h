@@ -450,7 +450,9 @@ struct sheng_awdl_ioctl_state {
   char country_code[3];
   uint8_t country_explicit;
   uint8_t power_on;
-  uint8_t power_before_sleep;
+  uint8_t radio_requested;
+  uint8_t panel_off;
+  uint8_t system_sleeping;
   uint8_t sleeping;
   uint8_t sync_enabled;
   uint8_t sync_requested;
@@ -653,7 +655,7 @@ static inline void sheng_awdl_state_init(struct sheng_awdl_ioctl_state *st, cons
   st->country_code[1] = 'X';
   st->country_code[2] = '\0';
   st->power_on = 1u;
-  st->power_before_sleep = 1u;
+  st->radio_requested = 1u;
   st->sleeping = 0u;
   st->sync_enabled = 0u;
   st->sync_requested = 0u;
@@ -1177,12 +1179,9 @@ static inline SHENG_AWDL_NOINLINE void sheng_awdl_refresh_country(struct sheng_a
 /* Immediate synchronous sleep quiesce (< 1 ms): tears down AWDL schedule/ROC,
  * clears traffic/service/advertiser state, drops link, and posts
  * kEvPowerChanged + APPLE80211_M_DRIVER_AVAILABLE. */
-static inline SHENG_AWDL_NOINLINE void sheng_awdl_handle_sleep(struct sheng_awdl_ioctl_state *st,
+static inline SHENG_AWDL_NOINLINE void sheng_awdl_quiesce(struct sheng_awdl_ioctl_state *st,
                                            const struct sheng_awdl_ops *ops) {
-  if (!st || !ops) return;
-  if (!st->sleeping) {
-    st->power_before_sleep = st->power_on;
-  }
+  if (st->sleeping) return;
   st->sleeping = 1u;
   st->power_on = 0u;
   st->sync_enabled = 0u;
@@ -1198,6 +1197,13 @@ static inline SHENG_AWDL_NOINLINE void sheng_awdl_handle_sleep(struct sheng_awdl
     ops->post_event(ops->ctx, SHENG_A80211_EV_POWER_CHANGED, NULL, 0u);
     ops->post_event(ops->ctx, SHENG_A80211_EV_DRIVER_AVAILABLE, &avail, sizeof(avail));
   }
+}
+
+static inline void sheng_awdl_handle_sleep(struct sheng_awdl_ioctl_state *st,
+                                           const struct sheng_awdl_ops *ops) {
+  if (!st || !ops) return;
+  st->system_sleeping = 1u;
+  sheng_awdl_quiesce(st, ops);
 }
 
 static inline int sheng_awdl_want_active(const struct sheng_awdl_ioctl_state *st) {
@@ -1242,38 +1248,43 @@ static inline SHENG_AWDL_NOINLINE void sheng_awdl_sync_hardware(struct sheng_awd
   }
 }
 
-static inline void sheng_awdl_handle_wake(struct sheng_awdl_ioctl_state *st,
-                                          const struct sheng_awdl_ops *ops) {
-  if (!st || !ops) return;
+/* Panel blanking and system sleep may end in either order. Neither event
+ * changes the radio selection made by Wi-Fi or an explicit kPower ioctl. */
+static inline void sheng_awdl_restore(struct sheng_awdl_ioctl_state *st,
+                                      const struct sheng_awdl_ops *ops, int notify_power) {
+  if (st->panel_off || st->system_sleeping) return;
   st->sleeping = 0u;
-  if (st->power_before_sleep) {
-    st->power_on = 1u;
-  }
+  st->power_on = st->radio_requested;
   if (ops->post_event) {
-    uint32_t avail = 1u;
+    uint32_t avail = st->power_on;
+    if (notify_power) ops->post_event(ops->ctx, SHENG_A80211_EV_POWER_CHANGED, NULL, 0u);
     ops->post_event(ops->ctx, SHENG_A80211_EV_DRIVER_AVAILABLE, &avail, sizeof(avail));
   }
   sheng_awdl_sync_hardware(st, ops);
+}
+
+static inline void sheng_awdl_handle_wake(struct sheng_awdl_ioctl_state *st,
+                                          const struct sheng_awdl_ops *ops) {
+  if (!st || !ops) return;
+  st->system_sleeping = 0u;
+  sheng_awdl_restore(st, ops, 0);
+}
+
+static inline void sheng_awdl_handle_panel_power(struct sheng_awdl_ioctl_state *st,
+                                                 const struct sheng_awdl_ops *ops, int on) {
+  if (!st || !ops || st->panel_off == (uint8_t)!on) return;
+  st->panel_off = (uint8_t)!on;
+  if (!on) sheng_awdl_quiesce(st, ops);
+  else sheng_awdl_restore(st, ops, 1);
 }
 
 static inline void sheng_awdl_handle_radio_power(struct sheng_awdl_ioctl_state *st,
                                                  const struct sheng_awdl_ops *ops,
                                                  int on) {
   if (!st || !ops) return;
-  if (!on) {
-    sheng_awdl_handle_sleep(st, ops);
-    st->power_before_sleep = 0u;
-    return;
-  }
-  st->sleeping = 0u;
-  st->power_on = 1u;
-  st->power_before_sleep = 1u;
-  if (ops->post_event) {
-    uint32_t avail = 1u;
-    ops->post_event(ops->ctx, SHENG_A80211_EV_POWER_CHANGED, NULL, 0u);
-    ops->post_event(ops->ctx, SHENG_A80211_EV_DRIVER_AVAILABLE, &avail, sizeof(avail));
-  }
-  sheng_awdl_sync_hardware(st, ops);
+  st->radio_requested = (uint8_t)(on != 0);
+  if (!on) sheng_awdl_quiesce(st, ops);
+  else sheng_awdl_restore(st, ops, 1);
 }
 
 static inline uint32_t sheng_awdl_default_tx_freq(const struct sheng_awdl_ioctl_state *st) {
@@ -1989,7 +2000,7 @@ static inline SHENG_AWDL_NOINLINE int sheng_awdl_handle_ioctl(struct sheng_awdl_
     return 0;
   }
   case SHENG_A80211_AWDL_SYNC_ENABLED: {
-    uint32_t v = (st->oper_mode != SHENG_AWDL_OPER_MODE_SUSPENDED &&
+    uint32_t v = (st->power_on && !st->sleeping && st->oper_mode != SHENG_AWDL_OPER_MODE_SUSPENDED &&
                   (st->sync_enabled || hw.enabled)) ? 1u : 0u;
     if (!buf || len == 0u) { *req_val = (int32_t)v; return 0; }
     /* macOS 27 apple80211_awdl_sync_enabled is 12 bytes with enabled at +8. */
@@ -2001,7 +2012,7 @@ static inline SHENG_AWDL_NOINLINE int sheng_awdl_handle_ioctl(struct sheng_awdl_
   }
   case SHENG_A80211_AWDL_SYNC_STATE: {
     uint32_t v = 0u;
-    if (st->oper_mode != SHENG_AWDL_OPER_MODE_SUSPENDED) {
+    if (st->power_on && !st->sleeping && st->oper_mode != SHENG_AWDL_OPER_MODE_SUSPENDED) {
       if (st->sync_enabled) v = (hw.enabled && !hw.is_master) ? 1u : 2u;
       else if (hw.enabled) v = hw.is_master ? 2u : 1u;
     }

@@ -3,6 +3,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 dest="${1:-$PWD/dist}"
+[[ $# -le 2 && ( -z "${2:-}" || "${2:-}" == --embed ) ]]
 mkdir -p "$dest"
 dest="$(cd "$dest" && pwd)"
 sandbox="$(mktemp -d "$dest/.assemble.XXXXXX")"
@@ -19,6 +20,11 @@ xcrun lipo "$exe" -verify_arch arm64 x86_64
 codesign --force --sign - --timestamp=none "$app"
 codesign --verify --strict "$app"
 "$exe" --self-test
+if [[ "${2:-}" == --embed ]]; then
+    [[ ! -e "$dest/Sheng Power.app" ]]
+    mv "$app" "$dest/Sheng Power.app"
+    exit 0
+fi
 ditto -c -k --keepParent "$app" "$sandbox/Sheng-Power.zip"
 mv "$sandbox/Sheng-Power.zip" "$dest/Sheng-Power.zip"
 shasum -a 256 "$dest/Sheng-Power.zip"

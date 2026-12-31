@@ -33,6 +33,10 @@ images-macos-*.zip
 installation-seed-*.zip
 sheng-8gb*.age
 *.agekey
+*.sgpt
+boot_a.full
+boot_b.full
+*.sheng-slot.json
 tools/sheng-power/dist/
 *.dbr
 *.macho

@@ -41,9 +41,11 @@ static void vsync() {
     if (timing && reg[SHENG_DPU_CTL1 + 0x0f4] == 1u && reg[SHENG_DPU_CTL1 + 0x134] == 1u) latch();
 }
 // Merging two halves with only one of them fetched never completes a line: the interface underruns on every frame.
-static bool starved() {return live.merge == 3 && live.fetch != 0x30;}
+static bool starved() {return live.merge == 3 && live.fetch != 0x30 && live.fetch != SHENG_HIDPI_FETCH;}
 
 static bool ctlResetStuck, fetchStuck, pixelClkRestoreWorks = true;
+static bool linkReady = true;
+static uint32_t rejectClock;
 static unsigned ctlResetDelay, flushDelay, activeDelay;
 static unsigned ctlSwResets, ctlStartWrites, pixelClkRestoreCalls;
 static bool cleanupResetSeen, cleanupPeriphSeen, cleanupIntfSeen, cleanupMergeSeen;
@@ -57,6 +59,7 @@ static void resetCleanupTrace() {
     lastDetachFlushMask = 0u;
 }
 static uint32_t rd32(uintptr_t base, uint32_t off) {
+    if (base == kDp + SHENG_DP_LINK_OFF && off == SHENG_DP_MAINLINK_READY) return linkReady ? 1u : 0u;
     if (base != kMdss) return 1u;
     ++mdssReads;
     if (off == SHENG_DPU_CTL1 + 0x030u) {
@@ -104,11 +107,16 @@ static void wr32(uintptr_t base, uint32_t off, uint32_t v) {
     }
     if (off == SHENG_DPU_INTF0) timing = v & 1u;
     if (off == SHENG_DPU_CTL1 + 0x018) {
-        if (timing && (v & SHENG_DPU_FLUSH_DMA4)) {
+        if (timing && (v & (SHENG_DPU_FLUSH_DMA4 | SHENG_HIDPI_FLUSH))) {
             CHECK(reg[SHENG_DPU_CTL1 + 0x0f4] == 1u && reg[SHENG_DPU_CTL1 + 0x134] == 1u);
             if (reg[SHENG_DPU_CTL1 + 0x0fc] == 0u) {
                 lastDetachFlushMask = v;
-                // Dual-LM detach MUST flush both DMA4/LM4 and DMA5/LM5 before clearing fetch.
+                // Check the active source pair and both mixers at detach.
+                if (live.fetch == SHENG_HIDPI_FETCH) {
+                    const uint32_t need = SHENG_HIDPI_FLUSH | SHENG_DPU_FLUSH_LM4 |
+                                          SHENG_DPU_FLUSH_LM5 | SHENG_DPU_FLUSH_CTL;
+                    CHECK((v & need) == need);
+                }
                 if (live.fetch == 0x30u) {
                     const uint32_t needDual = SHENG_DPU_FLUSH_DMA4 | SHENG_DPU_FLUSH_DMA5 |
                                               SHENG_DPU_FLUSH_LM4 | SHENG_DPU_FLUSH_LM5 | SHENG_DPU_FLUSH_CTL;
@@ -133,9 +141,43 @@ static volatile uint32_t gPanEnSent, gPanEnAcked, gPanEnRetries, gPanRxCount, gP
 static volatile uint32_t gPanLastOp, gPanLastLen, gPanLastRes;
 static uint32_t sheng_ext_vblank_count(void) { return 0u; }
 static uint32_t sheng_ext_underrun_count(void) { return 0u; }
-static void sheng_ext_display_stats(uint32_t[12]) {}
-static int qcom_ps5169_set_mode(uint8_t, bool, uint16_t *id) {*id = 0x6987; return 0;}
-static int qcom_qmp_set_dp_mode(bool, bool, bool) {return 0;}
+static void sheng_ext_display_stats(uint32_t[18]) {}
+static const char *sheng_audio_dp_boot_amdb(void) {
+    CHECK(!gDp || !gDp->lock || !gDp->lock->depth);
+    return "absent";
+}
+static int retimerError, comboError;
+#ifdef SHENG_DP_TEST_USB
+void dp_test_usb_begin(bool failRestart, bool powered);
+int dp_test_usb_retimer(uint8_t mode, bool reverse, uint16_t *id);
+void dp_test_usb_resume();
+int dp_test_usb_release(bool reverse);
+void dp_test_usb_end(bool failRestart);
+static bool combinedUsb;
+#endif
+static unsigned retimerCalls, comboCalls, sbuCalls, phyStops;
+static uint8_t retimerMode;
+static bool comboReverse, sbuWorks = true;
+static int qcom_ps5169_set_mode(uint8_t mode, bool reverse, uint16_t *id) {
+    ++retimerCalls;
+    retimerMode = mode;
+#ifdef SHENG_DP_TEST_USB
+    if (combinedUsb) return dp_test_usb_retimer(mode, reverse, id);
+#else
+    (void)reverse;
+#endif
+    *id = 0x6987;
+    return retimerError;
+}
+static int qcom_qmp_set_dp_mode(bool active, bool four, bool reverse) {
+    CHECK(!active && !four);
+    ++comboCalls;
+    comboReverse = reverse;
+#ifdef SHENG_DP_TEST_USB
+    if (combinedUsb) return dp_test_usb_release(reverse);
+#endif
+    return comboError;
+}
 static void sheng_ext_vblank_enable(bool) {}
 static bool native_dpu_ubwc_ready() {return true;}
 static uint32_t native_dpu_ubwc_hbb() {return SHENG_DPU_UBWC_DEFAULT_HBB;}
@@ -160,14 +202,20 @@ static bool dpTrainAt(ShengDpState *st, uint32_t rate, uint8_t, bool) {
     trains.push_back(rate); st->linkClkOn = true; st->snap.trained = trainingWorks; if (trainingWorks) st->snap.link_rate_khz = rate;
     return trainingWorks;
 }
-static bool dpProgramStream(ShengDpState *st, const ShengDpTiming &, bool, bool) {return st->pixelClkOn = true;}
+static bool dpProgramStream(ShengDpState *st, const ShengDpTiming &m, bool, bool) {
+    linkReady = m.pixel_clock_khz != rejectClock;
+    return st->pixelClkOn = true;
+}
 static void dpCtrlMainlinkDisable(ShengDpState *) {}
 static void dispccDisableLinkClks(ShengDpState *st) {st->linkClkOn = st->pixelClkOn = false;}
 static void dispccDisableAuxClk(ShengDpState *st) {st->auxClkOn = false;}
-static void phyPowerOff(ShengDpState *st, bool) {st->phyPowered = false;}
+static void phyPowerOff(ShengDpState *st, bool keepAux) {
+    ++phyStops;
+    if (!keepAux) st->phyAuxReady = false;
+    st->phyPowered = false;
+}
 static bool dpcdWriteByte(ShengDpState *, uint32_t, uint8_t) {return true;}
-static bool fsaConfigure(ShengDpState *, bool, bool) {return true;}
-static void clearSinkInfo(ShengDpState *) {}
+static bool fsaConfigure(ShengDpState *, bool, bool) { ++sbuCalls; return sbuWorks; }
 static uint64_t nowMs;
 static uint64_t mach_absolute_time() {return nowMs * 1000000ull;}
 static void absolutetime_to_nanoseconds(uint64_t t, uint64_t *ns) {*ns = t;}
@@ -195,6 +243,15 @@ static void IOSleep(unsigned ms) {
     CHECK(gDp->lock->depth == 0);
     if (asleep) asleep();
 }
+static bool scalerBusy, scalerOwned;
+static bool sheng_dpu9_dp_scaler(bool acquire) {
+    CHECK(acquire != scalerOwned);
+    if (acquire && scalerBusy) return false;
+    scalerOwned = acquire;
+    return true;
+}
+
+#define XNU_TARGET_OS_OSX 1
 #include "sheng-dp-pipe.inc"
 
 static ShengDpTiming timingOf(uint16_t w, uint16_t h, uint32_t khz) {
@@ -242,6 +299,43 @@ static void modeChanges() {
     plug(); trainingWorks = false; sheng_dp_dpu_stop();
     CHECK(!sheng_dp_dpu_start(&hd, 0, 0, true) && st.dirty && !st.dpuRestarting && !st.dpuActive && !keeps(notice));
     trainingWorks = true;
+
+    // Real register-model starts, including a SEND_VIDEO timeout, two-stage
+    // teardown and one in-lock retry. No stale hotplug generation can start.
+    {
+        const ShengDpTiming modes[] = {qhd, hd, fhd, timingOf(640, 480, 25175)};
+        CHECK(sheng_dp_recovery_mode(modes, 4, 0) == 2);
+        CHECK(sheng_dp_recovery_mode(modes, 4, 2) == 1);
+        CHECK(sheng_dp_recovery_mode(modes, 4, 1) == 3);
+        CHECK(sheng_dp_recovery_mode(modes, 4, 3) == -1);
+        CHECK(sheng_dp_recovery_mode(modes, 4, 4) == -1);
+        plug();
+        st.hotplugCtx = &st;
+        st.hotplugCb = [](bool, void *) {};
+        st.hotplugEventSeq = 41;
+        const auto selectMode = [&](uint64_t token, const ShengDpTiming *fallback) {
+            return sheng_dp_dpu_start_checked(&st, token, &hd, fallback, 0u, hd.h_active * 4u, true);
+        };
+        CHECK(!selectMode(40, &fhd) && st.dpuActive);
+        CHECK(sheng_dp_dpu_stop());
+        rejectClock = hd.pixel_clock_khz;
+        CHECK(selectMode(41, &fhd) == 2);
+        CHECK(st.dpuActive && st.keepMode.h_active == 1920u && !st.dirty && !st.dpuRestarting);
+        CHECK(sheng_dp_dpu_stop());
+        CHECK(!selectMode(41, nullptr) && !st.dpuActive && st.dirty);
+        st.dirty = false;
+        rejectClock = 0u;
+        CHECK(selectMode(41, &fhd) == 1 && st.dpuActive && st.keepMode.h_active == 1280u);
+        CHECK(sheng_dp_dpu_stop());
+        rejectClock = hd.pixel_clock_khz;
+        ctlResetStuck = true;
+        CHECK(!selectMode(41, &fhd) && st.dpuActive && st.dpuStopping);
+        CHECK(st.keepMode.h_active == 1280u);
+        ctlResetStuck = false;
+        CHECK(sheng_dp_dpu_stop());
+        rejectClock = 0u;
+        linkReady = true;
+    }
 
     // The dock has no display for 400 ms, or no lock for 100 ms. The picture must stay, and so the mode.
     for (const bool sink : {false, true}) {
@@ -348,6 +442,7 @@ static void modeChanges() {
         const unsigned readsBefore = mdssReads;
         const size_t nLive = sheng_dp_format_report(buf, sizeof(buf));
         CHECK(nLive > 0u && std::strstr(buf, "dbg ctl1=") != nullptr && mdssReads > readsBefore);
+        CHECK(std::strstr(buf, "dp-audio boot-amdb=absent\n") && !st.snap.audio_boot_amdb);
 
         // When systemSleeping == true or pixelClkOn == false, dbg row MUST NOT touch MDSS MMIO!
         st.systemSleeping = true;
@@ -355,6 +450,7 @@ static void modeChanges() {
         std::memset(buf, 0, sizeof(buf));
         const size_t nSleep = sheng_dp_format_report(buf, sizeof(buf));
         CHECK(nSleep > 0u && std::strstr(buf, "dbg q=") != nullptr && std::strstr(buf, "dbg ctl1=") == nullptr);
+        CHECK(std::strstr(buf, "dp-audio boot-amdb=absent\n") && !st.snap.audio_boot_amdb);
         CHECK(mdssReads == readsSleep);
         st.systemSleeping = false;
         st.pixelClkOn = false;
@@ -381,6 +477,7 @@ static void modeChanges() {
         CHECK(!st.systemSleeping && st.wakePending && st.dirty && st.pendingTeardown);
         CHECK(!dpRunPendingTeardown(&st) && st.pendingTeardown && st.dirty && st.dpuActiveFlag);
         fetchStuck = false;
+        nowMs += 100;
         CHECK(dpRunPendingTeardown(&st) && !st.pendingTeardown && !st.dpuActiveFlag && st.dirty);
         // Clean sleep quiesce logs sleep quiesced and clears pendingTeardown.
         plug();
@@ -388,6 +485,102 @@ static void modeChanges() {
         sheng_dp_sleep_quiesce();
         CHECK(!st.pendingTeardown && !st.dpuActiveFlag && sleepQuiescedLogs == 1u && sleepIncompleteLogs == 0u);
     }
+
+    // The dock can release CTL_1 while RPMh still denies the USB PHY wake.
+    // A USB 2 fallback also returns zero and must finish the same handoff.
+    {
+        plug(); change(hd);
+        st.snap.alt_valid = st.snap.dp_active = st.dpActiveFlag = 1u;
+        st.alt.mux_ctrl = SHENG_DP_MUX_DP4LN;
+        st.alt.svid = SHENG_DP_SVID;
+        st.snap.reverse = 1;
+        sleepQuiescedLogs = sleepIncompleteLogs = 0;
+        comboCalls = retimerCalls = sbuCalls = phyStops = 0;
+        comboError = -5;
+        sheng_dp_sleep_quiesce();
+        CHECK(comboCalls == 3u && retimerCalls == 1u && sbuCalls == 1u && phyStops == 1u);
+        CHECK(!sleepQuiescedLogs && sleepIncompleteLogs == 1u && !st.dpuActiveFlag);
+        CHECK(st.pendingTeardown && st.handoff == ShengDpState::RestoreCombo && st.handoffError == -5);
+        CHECK(st.appliedActive && sheng_dp_is_active() && !sheng_dp_is_ready() && !st.snap.trained);
+        CHECK(!dpRunPendingTeardown(&st) && comboCalls == 3u);
+        const unsigned reads = mdssReads;
+        char report[4096];
+        CHECK(sheng_dp_format_report(report, sizeof(report)) > 0u);
+        CHECK(std::strstr(report, "usb handoff step=3 error=-5 retries=0/6"));
+        comboError = 0;
+        sheng_dp_sleep_wake();
+        CHECK(!sheng_dp_set_mode(&hd, false) && !sheng_dp_dpu_start(&hd, 0, 0, true));
+        CHECK(dpRunPendingTeardown(&st) && comboCalls == 4u && comboReverse && retimerCalls == 1u);
+        CHECK(!st.pendingTeardown && !st.appliedActive && !sheng_dp_is_active() && st.dirty);
+        CHECK(dpRunPendingTeardown(&st) && comboCalls == 4u && phyStops == 1u && reads == mdssReads);
+
+        plug();
+        retimerCalls = comboCalls = sbuCalls = phyStops = 0;
+        retimerError = -5;
+        sheng_dp_sleep_quiesce();
+        CHECK(st.pendingTeardown && !st.snap.ps5169_ok && st.handoff == ShengDpState::RestoreRetimer);
+        CHECK(retimerCalls == 3u && !comboCalls && phyStops == 1 && sbuCalls == 1u);
+        sheng_dp_sleep_wake();
+        for (unsigned attempt = 0; attempt < 6; ++attempt) {
+            CHECK(!dpRunPendingTeardown(&st) && retimerCalls == 4u + attempt);
+            CHECK(!dpRunPendingTeardown(&st) && retimerCalls == 4u + attempt);
+            nowMs += 100u << attempt;
+        }
+        retimerError = 0;
+        CHECK(!dpRunPendingTeardown(&st) && retimerCalls == 9u && !comboCalls);
+        dpHandoffCableLocked(&st, st.alt);
+        CHECK(!dpRunPendingTeardown(&st) && retimerCalls == 9u); // duplicate contract
+        auto usb = st.alt;
+        usb.mux_ctrl = SHENG_DP_MUX_USB3_ONLY;
+        usb.orientation = SHENG_DP_ORI_REVERSE;
+        dpHandoffCableLocked(&st, usb);
+        st.alt = usb;
+        st.dirty = true;
+        CHECK(dpRunPendingTeardown(&st) && !st.pendingTeardown && st.dirty);
+        CHECK(retimerMode == SHENG_PS5169_USB && comboReverse && comboCalls == 1 && retimerCalls == 10u);
+        CHECK(sbuCalls == 1u && phyStops == 1u);
+
+        plug();
+        sbuWorks = false;
+        retimerCalls = comboCalls = sbuCalls = phyStops = 0;
+        sheng_dp_sleep_quiesce();
+        CHECK(st.pendingTeardown && sbuCalls == 3u && !retimerCalls && !comboCalls);
+        sbuWorks = true;
+        comboError = -5;
+        sheng_dp_sleep_wake();
+        CHECK(!dpRunPendingTeardown(&st) && retimerCalls == 1u && comboCalls == 1u);
+        CHECK(st.handoff == ShengDpState::RestoreCombo);
+        dpHandoffCableLocked(&st, usb);
+        CHECK(st.handoff == ShengDpState::RestoreRetimer && !st.handoffRetries);
+        comboError = 0;
+        CHECK(dpRunPendingTeardown(&st) && retimerCalls == 2u && comboCalls == 2u && comboReverse);
+        CHECK(phyStops == 1u && !st.pendingTeardown && retimerMode == SHENG_PS5169_USB);
+    }
+
+#ifdef SHENG_DP_TEST_USB
+    // Exercise the board exit path against the current staged combo PHY.
+    // A denied RPMh wake keeps four lanes, then either PIPE or UTMI is valid.
+    combinedUsb = true;
+    for (const bool powered : {false, true}) for (const bool failRestart : {false, true}) {
+        plug(); change(hd);
+        st.snap.reverse = 1u;
+        st.snap.dp_active = st.dpActiveFlag = 1u;
+        retimerCalls = comboCalls = sleepQuiescedLogs = sleepIncompleteLogs = 0u;
+        dp_test_usb_begin(failRestart, powered);
+        sheng_dp_sleep_quiesce();
+        CHECK(comboCalls == (powered ? 0u : 3u) && !sleepQuiescedLogs && sleepIncompleteLogs == 1u);
+        CHECK(retimerCalls == (powered ? 3u : 1u) && st.handoffError == -5);
+        CHECK(st.pendingTeardown && st.appliedActive && sheng_dp_is_active() && !sheng_dp_is_ready());
+        dp_test_usb_resume();
+        sheng_dp_sleep_wake();
+        CHECK(dpRunPendingTeardown(&st) && !st.pendingTeardown && !st.appliedActive && !sheng_dp_is_active());
+        CHECK(dpRunPendingTeardown(&st) && comboCalls == (powered ? 1u : 4u));
+        CHECK(retimerCalls == (powered ? 4u : 1u));
+        dp_test_usb_end(failRestart);
+    }
+    combinedUsb = false;
+    std::puts("PASS staged DWC3 + DP: RPMh refusal retains ownership, PIPE and UTMI complete once");
+#endif
 
     // Active DPU with !pixelClkOn blocks flips, invalidates training, avoids inaccessible MMIO if
     // clock restore fails, and completes Stage 1 + Stage 2 stop once pixel clock restoration succeeds.
@@ -409,6 +602,48 @@ static void modeChanges() {
         pixelClkRestoreWorks = true;
         CHECK(sheng_dp_dpu_stop() && !st.dpuActiveFlag && !st.dpuStopping && !st.dpuDetachSubmitted);
     }
+}
+
+static void scaledFlips(ShengDpState &st) {
+    constexpr uint32_t va = 0x20000000, ctl = SHENG_DPU_CTL1;
+    constexpr uint32_t left = SHENG_HIDPI_VIG2, right = SHENG_HIDPI_VIG3;
+    constexpr uint32_t panelFetch = ctl - 0x1000 + 0xfc;
+    const ShengDpUbwc ubwc = {1, 233472, 20480, 320, 59215872};
+    const auto scale = [&](bool compressed, uint32_t bytes) {
+        return dpDpuFlipLocked(&st, va, 20480, 3840, 2160, false,
+                               compressed ? &ubwc : nullptr, 5120, 2880, bytes);
+    };
+    // The internal panel owns VIG0/1. Reject a conflict before queuing a flush.
+    reg[panelFetch] = 1u << 18;
+    CHECK(!scale(false, 58982400) && !pending && !st.scaled);
+    reg[panelFetch] = 3u << 16;
+    CHECK(!scale(false, 58982399) && !pending && !st.scaled);
+    CHECK(!scalerOwned);
+    scalerBusy = true; // CTL0 has an incoming route even with a clear live fetch mask.
+    CHECK(!scale(false, 58982400) && !pending && !st.scaled && !scalerOwned);
+    scalerBusy = false;
+    CHECK(scale(false, 58982400) && st.scaled && scalerOwned);
+    CHECK(live.fetch == 0x30 && (pending & SHENG_HIDPI_FLUSH) == SHENG_HIDPI_FLUSH);
+    vsync();
+    CHECK(!starved() && live.fetch == SHENG_HIDPI_FETCH && !live.lm4 && !live.lm5);
+    CHECK(reg[ctl + 0x10] == SHENG_HIDPI_LAYER && reg[ctl + 0x24] == SHENG_HIDPI_LAYER);
+    CHECK(reg[left + SHENG_DPU_SSPP_SRC_XY] == 0 && reg[right + SHENG_DPU_SSPP_SRC_XY] == 2560);
+    CHECK(reg[left + SHENG_DPU_SSPP_OUT_XY] == 0 && reg[right + SHENG_DPU_SSPP_OUT_XY] == 1920);
+    for (const auto base : {left, right}) {
+        CHECK(reg[base + 0xa10] == 2796202 && reg[base + 0xa14] == 2796202);
+        CHECK(reg[base + 0xa40] == ((2880u << 16) | 2560u));
+        CHECK(reg[base + 0xa48] == ((2160u << 16) | 1920u));
+    }
+    CHECK(scale(true, ubwc.total_bytes) && st.dpuUbwcActive);
+    vsync();
+    CHECK(reg[right + SHENG_DPU_SSPP_SRC0_ADDR] == va + ubwc.pixel_offset);
+    CHECK(reg[left + SHENG_DPU_SSPP_SRC2_ADDR] == va);
+    CHECK(dpDpuFlipLocked(&st, va, 15360, 3840, 2160, false, nullptr));
+    vsync();
+    CHECK(!starved() && !st.scaled && live.fetch == 0x30 && live.lm4 == 0x22 && live.lm5 == 0x22);
+    CHECK(scale(false, 58982400));
+    vsync();
+    CHECK(reg[panelFetch] == (3u << 16));
 }
 
 int main() {
@@ -502,7 +737,22 @@ int main() {
         CHECK(!teardownDpLocked(&st, false, false, false) && st.pixelClkOn && st.dpuActiveFlag);
         fetchStuck = false;
         CHECK(sheng_dp_dpu_stop() && !st.dpuActiveFlag && !st.dpuStopping);
+        // A successful CTL stop alone cannot complete a queued USB return.
+        CHECK(st.pendingTeardown && !dpDpuStartLocked(&st, dual, 0u, 0u, true));
+        CHECK(dpRunPendingTeardown(&st) && !st.pendingTeardown && !st.snap.trained);
 
+        st.snap.trained = 1;
+        start(dual);
+        scaledFlips(st);
+        resetCleanupTrace();
+        fetchStuck = true;
+        CHECK(!sheng_dp_dpu_stop() && scalerOwned);
+        fetchStuck = false;
+        CHECK(sheng_dp_dpu_stop() && !scalerOwned);
+        CHECK(!reg[SHENG_HIDPI_VIG2 + 0xa04] && !reg[SHENG_HIDPI_VIG3 + 0xa04]);
+        CHECK((lastDetachFlushMask & SHENG_HIDPI_FLUSH) == SHENG_HIDPI_FLUSH);
+        CHECK(!st.scaled && !st.snap.scaler_width && !st.snap.scaler_height);
+        CHECK(cleanupFlushMask == kCleanupFlush);
         // The same without a stop in between, as with a resolution change or merged plug events.
         st.snap.trained = 1;
         start(dual); start(single); start(dual); start(dual); start(single);

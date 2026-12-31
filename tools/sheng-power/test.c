@@ -54,6 +54,11 @@ static void parser(void) {
     CHECK(!value_in("r v=3.14","r","v",10,&n));
 }
 
+static PowerSample with_sensors(PowerSample s) {
+    power_soc(&s,"version=1 age_ms=100 cpu_mc=45200 gpu_mc=40100 mem_mc=42300 pressure=0 over=0");
+    return s;
+}
+
 static void switches(void) {
     PowerSample s=power_parse(SAFE,IDLE,0);
     CHECK(s.pack_valid && s.observed && !s.charging && !s.external && !s.usb_valid && s.pack_centi==3100);
@@ -69,7 +74,8 @@ static void switches(void) {
     CHECK(!can_switch(power_parse(SAFE,CPU("1","5"),1),0));
     CHECK(!can_switch(power_parse(SAFE,CPU("2","0"),2),0));
     CHECK(can_switch(power_parse(SAFE,CPU("2","0"),2),1));
-    CHECK(can_switch(power_parse(SAFE,LOW,1),0));
+    CHECK(!can_switch(power_parse(SAFE,LOW,1),0));
+    CHECK(can_switch(with_sensors(power_parse(SAFE,LOW,1)),0));
     CHECK(!can_switch(power_parse(NULL,NULL,-1),1));
     CHECK(!can_switch(power_parse(SAFE,NULL,0),1));
     CHECK(!can_switch(power_parse(SAFE,"version=1 available=1 mode=4 panel_off=0 power_mode=0 thermal_level=0 age_ns=3000000001",0),1));
@@ -108,6 +114,25 @@ static void switches(void) {
     CHECK(!can_switch(power_parse(PLUGGED("1"),LOW,1),0));
 }
 
+static void capacity(void) {
+#define CAPACITY(field,mask) "battery: st=4 " field " temp=3100 fl=11 ans=8\n" \
+    RAW_DATA("3100",mask," temp_age_ms=5 inhibited=-1") SOURCE("0")
+    PowerSample s=power_parse(CAPACITY("pct=-1","a1"),IDLE,0);
+    CHECK(s.pack_valid && s.source_known && !s.capacity_known && !s.console_ready);
+    CHECK(!can_switch(s,1) && power_mode_confirmed(s));
+    CHECK(!can_switch(power_parse(CAPACITY("pct=-1","fffff"),LOW,1),0));
+    CHECK(!can_switch(power_parse(CAPACITY("pct=-2","fffff"),IDLE,0),1));
+    CHECK(!can_switch(power_parse(CAPACITY("pct=101","fffff"),IDLE,0),1));
+    CHECK(!can_switch(power_parse(CAPACITY("pct=1 pct=2","fffff"),IDLE,0),1));
+    CHECK(!can_switch(power_parse(CAPACITY("","fffff"),IDLE,0),1));
+    CHECK(!can_switch(power_parse(CAPACITY("pct=0","a1"),IDLE,0),1));
+    CHECK(!can_switch(power_parse(CAPACITY("pct=0","e0a1"),IDLE,0),1));
+    CHECK(power_parse(CAPACITY("pct=0","a5"),IDLE,0).capacity_known);
+    CHECK(can_switch(power_parse(CAPACITY("pct=100","a5"),IDLE,0),1));
+    CHECK(can_switch(with_sensors(power_parse(CAPACITY("pct=45","1e0a1"),LOW,1)),0));
+#undef CAPACITY
+}
+
 static void pack_freshness(void) {
     PowerSample s=power_parse(LEGACY,LOW,1);
     CHECK(s.observed && s.source_known && s.mode==1 && s.cpu_busy_pm==716);
@@ -118,7 +143,7 @@ static void pack_freshness(void) {
     CHECK(!can_switch(power_parse(AGED("11","10","4294967296","0"),IDLE,0),1));
     CHECK(!can_switch(power_parse(AGED("11","10","1 temp_age_ms=0","0"),IDLE,0),1));
     CHECK(can_switch(power_parse(AGED("11","10","0","0"),IDLE,0),1));
-    CHECK(can_switch(power_parse(AGED("11","10","80000","0"),LOW,1),0));
+    CHECK(can_switch(with_sensors(power_parse(AGED("11","10","80000","0"),LOW,1)),0));
     CHECK(!can_switch(power_parse(AGED("11","10","80001","0"),LOW,1),0));
     CHECK(power_parse(AGED("11","10","80001","0"),LOW,1).pack_stale);
     CHECK(can_switch(power_parse(AGED("17","10","25000","1"),IDLE,0),1));
@@ -131,7 +156,7 @@ static void pack_freshness(void) {
     CHECK(!can_switch(power_parse(BATT("11","3100","10") RAW_DATA("3100","b1"," temp_age_ms=5 inhibited=1") SOURCE("0"),LOW,1),0));
     CHECK(!can_switch(power_parse(BATT("17","3100","10") RAW_DATA("3100","b1"," temp_age_ms=5 inhibited=1") SOURCE("1"),IDLE,0),1));
     CHECK(!can_switch(power_parse(BATT("11","3100","10") RAW_DATA("3100","b1"," temp_age_ms=5 inhibited=2") SOURCE("0"),LOW,1),0));
-    CHECK(can_switch(power_parse(BATT("13","3100","10") RAW_DATA("3100","b1"," temp_age_ms=5 inhibited=1") SOURCE("1"),IDLE,0),1));
+    CHECK(can_switch(power_parse(BATT("13","3100","10") RAW_DATA("3100","b5"," temp_age_ms=5 inhibited=1") SOURCE("1"),IDLE,0),1));
     CHECK(!can_switch(power_parse(SAFE SOURCE("0"),LOW,1),0));
     CHECK(!can_switch(power_parse(BATT("11","3100","10") RAW_DATA("3100","21"," temp_age_ms=5") SOURCE("0"),LOW,1),0));
     CHECK(!power_parse(BATT("17","3100","10") RAW_DATA("3100","a0"," temp_age_ms=5") SOURCE("1"),LOW,1).charging);
@@ -144,7 +169,7 @@ static void pack_freshness(void) {
 static void freshness(void) {
     PowerSample s;
     ChargeClock c={0};
-#define POLL(data,now) do { s=power_parse(data,LOW,1); power_freshness(&s,&c,now); } while (0)
+#define POLL(data,now) do { s=with_sensors(power_parse(data,LOW,1)); power_freshness(&s,&c,now); } while (0)
     POLL(PLUGGED("19"),1);
     CHECK(!s.usb_valid && !can_switch(s,0));
     POLL(PLUGGED("21"),5);
@@ -199,9 +224,45 @@ static void confirmation(void) {
     CHECK(power_confirmation(power_parse(NULL,LOW,1),1,1)==PowerConfirmed);
 }
 
+static void silicon(void) {
+    const char *good="version=1 age_ms=1000 cpu_mc=47300 gpu_mc=39800 mem_mc=37200 pressure=0 over=0";
+    PowerSample s=power_parse(SAFE,LOW,1);
+    power_soc(&s,good);
+    CHECK(!s.soc_incomplete && can_switch(s,0));
+    CHECK(s.cpu_temp_valid && s.cpu_mc==47300 && s.gpu_temp_valid && s.gpu_mc==39800);
+    CHECK(s.mem_temp_valid && s.mem_mc==37200);
+    const char *bad[]={NULL,"","version=1 age_ms=0",
+        "version=1 age_ms=1001 cpu_mc=47300 gpu_mc=39800 mem_mc=37200 pressure=0 over=0",
+        "version=1 age_ms=5 cpu_mc=-2147483648 gpu_mc=39800 mem_mc=37200 pressure=0 over=0",
+        "version=1 age_ms=5 cpu_mc=46000 gpu_mc=-2147483648 mem_mc=37200 pressure=0 over=0",
+        "version=1 age_ms=5 cpu_mc=46000 gpu_mc=38000 mem_mc=0 mem_mc=1 pressure=0 over=0",
+        "version=1 age_ms=5 cpu_mc=46000 gpu_mc=38000 mem_mc=42000 pressure=5 over=0",
+        "version=1 age_ms=-1 cpu_mc=46000 gpu_mc=38000 mem_mc=42000 pressure=0 over=1"};
+    for (unsigned i=0;i<sizeof bad/sizeof bad[0];++i) {
+        power_soc(&s,bad[i]);
+        CHECK(s.soc_incomplete && !can_switch(s,0));
+    }
+    power_soc(&s,"version=1 age_ms=0 cpu_mc=96000 gpu_mc=81000 mem_mc=40000 pressure=0 over=1");
+    CHECK(s.hot && !can_switch(s,0));
+    s=power_parse(SAFE,LOW,1);
+    power_soc(&s,"version=1 age_ms=0 cpu_mc=96000 gpu_mc=81000 mem_mc=40000 pressure=3 over=0");
+    CHECK(s.hot && s.pressure==3 && !can_switch(s,0));
+    s=power_parse(SAFE,CPU("1","4"),1);
+    power_soc(&s,good);
+    CHECK(s.hot && s.pressure==4);
+    s=power_parse(SAFE,NULL,1);
+    power_soc(&s,"version=1 age_ms=0 cpu_mc=96000 gpu_mc=81000 mem_mc=40000 pressure=3 over=0");
+    CHECK(s.hot && s.pressure==3 && !can_switch(s,0));
+    s=power_parse(SAFE,IDLE,0);
+    power_soc(&s,NULL);
+    CHECK(s.pressure==-1 && can_switch(s,1));
+}
+
 int main(void) {
     parser();
+    silicon();
     switches();
+    capacity();
     pack_freshness();
     freshness();
     confirmation();

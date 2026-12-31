@@ -4,6 +4,7 @@ import copy
 import importlib.util
 import json
 import os
+import plistlib
 from pathlib import Path
 import struct
 import tempfile
@@ -25,6 +26,18 @@ BOARD_FW = {'prefix': 'firmware/board', 'files': {
 ADDON = [('firmware/board/' + n, n.encode()) for n in BOARD_FW['files']] + [
     ('fingerprint/sheng-biometricd', SERVICE), ('libexec/biometrickitd', SERVICE),
     ('test/share/manual-session', b'1\n')]
+BUNDLE = struct.pack('<8I', 0xfeedfacf, 0x0100000c, 0, 8, 0, 0, 0, 0)
+RUNTIME = [
+    (boot.WIFI, SERVICE + b'wireless'),
+    (boot.WIFI_CONF, b'# Networks arrive from the native Wi-Fi control channel.\nap_scan=1\n'),
+    (boot.WIFI_JOB, plistlib.dumps(dict(Label='org.unixnu.wifi.supplicant',
+        ProgramArguments=['/private/var/ngpu/bin/unixnu-wpa_supplicant', '-Dsheng', '-ien0',
+                          '-c/private/var/ngpu/etc/wifi/wpa_supplicant.conf', '-q'],
+        StandardOutPath='/dev/null', StandardErrorPath='/dev/null',
+        RunAtLoad=True, KeepAlive=True, ThrottleInterval=3, UserName='root', Umask=0o77, ProcessType='Interactive'))),
+    (boot.AUDIO, BUNDLE + b'ShengAudioMicrophone\0'),
+    (boot.METAL, BUNDLE + b'NativeAdrenoMetal\0'),
+]
 
 
 def addon(members):
@@ -66,6 +79,89 @@ action = "shutdown"
 
 
 class Checks(unittest.TestCase):
+    def test_embedded_board_inputs(self):
+        import runpy
+        inputs = runpy.run_path(str(Path(__file__).with_name('check-sheng-hid-bindings.py')))['check_inputs']
+        pins = {'novatek/novatek_nt36532_n81a_fw_csot.bin':boot.digest(b'touch'),
+                'nanosic/MCU_Upgrade.bin':boot.digest(b'keyboard')}
+        class Fake:
+            def __init__(self):
+                self.table = {0:['_native_touch_firmware'],32:['_native_keyboard_firmware'],
+                              64:['_native_touch_firmware_size'],68:['_native_keyboard_firmware_size']}
+                self.values = {0:b'touch',32:b'keyboard',64:struct.pack('<I',5),68:struct.pack('<I',8)}
+            def symbols(self):
+                return self.table
+            def read(self,address,count):
+                return self.values[address][:count]
+        fake=Fake()
+        inputs(fake,[fake],pins)
+        for field in (0,32,64,68):
+            for failure in ('missing','duplicate','damaged'):
+                candidate=Fake()
+                if failure=='missing':
+                    del candidate.table[field]
+                elif failure=='duplicate':
+                    candidate.table[128]=candidate.table[field]
+                else:
+                    candidate.values[field]=bytes(4)
+                with self.subTest(field=field,failure=failure), self.assertRaises(ValueError):
+                    inputs(candidate,[candidate],pins)
+        name='firmware/ath12k/WCN7850/hw2.0/amss.bin'
+        radio={name:{'bytes':5, 'sha256':boot.digest(b'radio')}}
+        boot.check_addon(addon(ADDON+[(name,b'radio')]),BOARD_FW,wireless=radio)
+        for extra in ([],[(name,b'wrong')],[(name+'.other',b'radio')]):
+            with self.assertRaises(ValueError):
+                boot.check_addon(addon(ADDON+extra),BOARD_FW,wireless=radio)
+
+    def test_runtime_and_variant(self):
+        blobs = dict.fromkeys(boot.FILES, b'x')
+        blobs[boot.CONFIG], blobs[boot.DATA] = menu(), SEED
+        blobs[boot.KERNEL] = (b'\xcf\xfa\xed\xfe' + b'sheng/26C5035r/8gb/16k/' + REVISION.encode() +
+                              b'\0sheng-features/v1/encoder=0\0')
+        def read(members):
+            blobs[boot.KERNEL + '.gpuaddon'] = addon(ADDON + members)
+            fs = SimpleNamespace(walk=SimpleNamespace(files=blobs.keys), readbytes=blobs.__getitem__)
+            details = {}
+            with patch.object(boot, 'SEED_SHA', boot.digest(SEED)), patch('json.loads', return_value=BOARD_FW):
+                boot.inspect_files(fs, details)
+            return details
+        details = read(RUNTIME)
+        self.assertIs(details['encoder'], False)
+        self.assertEqual(details['runtime'], {p: boot.digest(blob) for p, blob in RUNTIME})
+        display = dict(qcom_iris_encoder_enabled=False, page_size=16384, sheng_dpu9_frontend=True, sheng_wifi_owner='c'*40,
+                       sheng_pen_hid=True, sheng_uvc=True, sheng_usb_restore=True)
+        wifi = dict(built=True, target='macos27', sheng_open_join=True, cdhash='c'*40, daemons_prefix='Library/LaunchDaemons',
+                    sheng_external_eap_adapter=True, external_eap_default=False,
+                    files={p.replace('Library/LaunchDaemons/', 'daemons/'):boot.digest(b) for p,b in RUNTIME[:3]})
+        boot.check_features(details, display, wifi, '0')
+        for name in ('sheng_external_eap_adapter','external_eap_default','cdhash','built','sheng_open_join'):
+            missing = wifi.copy()
+            del missing[name]
+            with self.subTest(missing=name), self.assertRaises(ValueError):
+                boot.check_features(details,display,missing,'0')
+        for name, value in [('built', 1),('target','ios27'),('sheng_open_join', False),('cdhash','e'*40),
+                            ('external_eap_default',True),('sheng_external_eap_adapter',False),
+                            ('files', dict.fromkeys(wifi['files'],'0'*64))]:
+            with self.subTest(wifi=name), self.assertRaises(ValueError):
+                boot.check_features(details, display, {**wifi, name:value}, '0')
+        for name, value in [('qcom_iris_encoder_enabled',True),('page_size',4096),('sheng_dpu9_frontend',False),
+                            ('sheng_pen_hid',False),('sheng_uvc',False),('sheng_usb_restore',0)]:
+            with self.subTest(display=name), self.assertRaises(ValueError):
+                boot.check_features(details, {**display, name:value}, wifi, '0')
+        for i, (name, data) in enumerate(RUNTIME):
+            with self.subTest(omitted=name), self.assertRaises(ValueError):
+                read(RUNTIME[:i] + RUNTIME[i+1:])
+            bad = data.replace(b'-ien0',b'-ien1') if name==boot.WIFI_JOB else b'old contents'
+            with self.subTest(changed=name), self.assertRaises(ValueError):
+                read(RUNTIME[:i] + [(name,bad)] + RUNTIME[i+1:])
+        blobs[boot.KERNEL] = blobs[boot.KERNEL].replace(b'encoder=0',b'encoder=1')
+        boot.check_features(read(RUNTIME), dict(display,qcom_iris_encoder_enabled=True), wifi, '1')
+        with self.assertRaises(ValueError):
+            boot.check_features(read(RUNTIME), display, wifi, '0')
+        blobs[boot.KERNEL] += b'sheng-features/v1/encoder=0\0'
+        with self.assertRaises(ValueError):
+            read(RUNTIME)
+
     def test_menu(self):
         valid = menu()
         boot.verify_menu(valid)
@@ -139,6 +235,35 @@ class Checks(unittest.TestCase):
             altered[ix][key] = '12'
             with self.subTest(field=key), self.assertRaises(ValueError):
                 boot.check_reports(*altered)
+
+    def test_ambiguous_build_record(self):
+        config, image = menu(), bytes(8192)
+        hashes = {name: boot.digest(name.encode()) for name in boot.FILES}
+        details = dict(encoder=False, runtime={name: boot.digest(data) for name, data in RUNTIME})
+
+        def inspect(_, result):
+            result.update(details)
+            return config, SEED, hashes, REVISION
+
+        with tempfile.TemporaryDirectory() as td, patch.object(boot, 'unpack', return_value=(None,)), \
+                patch.object(boot, 'inspect', side_effect=inspect), patch('builtins.print'):
+            path = Path(td) / boot.NAME
+            path.write_bytes(image)
+            sha = boot.digest(image)
+            path.with_suffix('.img.sha256').write_text(f'{sha}  {boot.NAME}\n')
+            sidecar = path.with_name(boot.MANIFEST)
+            good = json.dumps(boot.record(image, config, hashes, REVISION, details))
+            sidecar.write_text(good)
+            boot.verify(path, REVISION, sha)
+            for key, bad in [('ram_gb', '{"ram_gb": 12,' + good[1:]),
+                             ('escaped', r'{"ram_g\u0062": 8,' + good[1:]),
+                             ('encoder', good.replace('"encoder": false', '"encoder": true, "encoder": false')),
+                             ('metal', good.replace('"metal":', '"metal": "stale", "metal":'))]:
+                # A last-key-wins decoder would see the correct commit and all the expected hashes.
+                self.assertEqual(json.loads(bad), json.loads(good))
+                sidecar.write_text(bad)
+                with self.subTest(field=key), self.assertRaisesRegex(ValueError, 'Duplicate'):
+                    boot.verify(path, REVISION, sha)
 
     def test_record_and_trusted_inputs(self):
         config, image, hashes = menu(), bytes(8192), {boot.KERNEL: 'fixture'}

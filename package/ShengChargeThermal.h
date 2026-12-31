@@ -95,6 +95,9 @@ typedef struct {
     uint8_t sic_hist_valid;
     uint8_t jeita_tier;         /* 0..3 pack JEITA backstop tier */
     uint8_t usb_hot;            /* 1 when USB NTC backstop active */
+    uint8_t board_seen;         /* thermistors available during this attachment */
+    uint8_t usb_seen;
+    uint8_t sensor_missing;     /* a previously available board or USB reading failed */
     int32_t virtual_mc;
     int32_t hist_mc[3];         /* [0] = T_k, [1] = T_{k-1}, [2] = T_{k-2} */
     uint16_t monitor_flags;
@@ -329,6 +332,12 @@ static inline void sheng_ct_step(ShengChargeThermal *st, const ShengCtInput *in,
      * until a valid release sample (or disconnect). */
     const int usb_sample = in->usb_valid && in->usb_mc != SHENG_CT_TEMP_NONE;
     if (usb_sample && in->usb_mc >= 60000) st->usb_hot = 1u;
+    if (usb_sample) st->usb_seen = 1u;
+    if (in->board_valid) st->board_seen = 1u;
+    /* Keep the pack-only fallback on boards where ADC5 never came up. A
+     * failed conversion after a good reading cannot demonstrate cooling. */
+    st->sensor_missing = (st->board_seen && !in->board_valid) || (st->usb_seen && !usb_sample);
+    const int hold_limits = in->hold_limits || st->sensor_missing;
 
     /* Update [VIRTUAL-SENSOR] with 10 C glitch filter. */
     uint8_t fallback = 0u;
@@ -336,6 +345,7 @@ static inline void sheng_ct_step(ShengChargeThermal *st, const ShengCtInput *in,
     if (raw_virtual == SHENG_CT_TEMP_NONE) {
         /* No new PID/JEITA decision or release without a pack sample.
          * Only tighten FCC. Leave any stricter request and level intact. */
+        st->glitch_streak = 0u;
         if (st->usb_hot && st->applied_fcc_ua > SHENG_CT_USB_HOT_FCC_UA) {
             st->applied_fcc_ua = SHENG_CT_USB_HOT_FCC_UA;
             st->need_reset_send = 1u;
@@ -347,8 +357,12 @@ static inline void sheng_ct_step(ShengChargeThermal *st, const ShengCtInput *in,
         out->fcc_ua = st->applied_fcc_ua;
         return;
     }
-    if (!in->hold_limits && usb_sample && in->usb_mc <= 55000) st->usb_hot = 0u;
-    if (st->has_virtual) {
+    if (!hold_limits && usb_sample && in->usb_mc <= 55000) st->usb_hot = 0u;
+    if (st->has_virtual && hold_limits && raw_virtual < st->virtual_mc) {
+        /* Clamping the output alone would still clear the MONITOR/SIC
+         * hysteresis bits and prime the PID for a release on the next tick. */
+        st->glitch_streak = 0u;
+    } else if (st->has_virtual) {
         int32_t diff = raw_virtual - st->virtual_mc;
         if (diff < 0) diff = -diff;
         if (diff >= SHENG_CT_GLITCH_DELTA_MC && st->glitch_streak < SHENG_CT_GLITCH_MAX_SKIPS) {
@@ -396,6 +410,7 @@ static inline void sheng_ct_step(ShengChargeThermal *st, const ShengCtInput *in,
         sic_count = SHENG_CT_SIC_TGAME_LEVELS;
     }
 
+    const uint32_t previous_fcc = st->sic_fcc_ua;
     if (!st->sic_hist_valid) {
         st->hist_mc[0] = st->hist_mc[1] = st->hist_mc[2] = st->virtual_mc;
         st->sic_hist_valid = 1u;
@@ -435,7 +450,8 @@ static inline void sheng_ct_step(ShengChargeThermal *st, const ShengCtInput *in,
 
     /* 3. Pack JEITA safety backstop (raw battery_mc) + USB connector NTC safety backstop. */
     const uint8_t tier = sheng_ct_update_jeita(st->jeita_tier, in->battery_mc);
-    if (!in->hold_limits || tier > st->jeita_tier) st->jeita_tier = tier;
+    if (!hold_limits || tier > st->jeita_tier) st->jeita_tier = tier;
+    if (hold_limits && st->sic_fcc_ua > previous_fcc) st->sic_fcc_ua = previous_fcc;
 
     uint32_t eff_fcc = st->sic_fcc_ua;
     if (st->jeita_tier >= 3u) {
@@ -451,7 +467,7 @@ static inline void sheng_ct_step(ShengChargeThermal *st, const ShengCtInput *in,
     if (st->usb_hot && eff_fcc > SHENG_CT_USB_HOT_FCC_UA)
         eff_fcc = SHENG_CT_USB_HOT_FCC_UA;
 
-    if (in->hold_limits) {
+    if (hold_limits) {
         if (level < st->applied_level) level = st->applied_level;
         if (eff_fcc > st->applied_fcc_ua) eff_fcc = st->applied_fcc_ua;
     }

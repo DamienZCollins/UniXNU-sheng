@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Real AudioProbe functions with a deterministic clock, GLINK peer and locks.
 #include <cstdint>
+#include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -31,6 +32,7 @@ static struct {
 } gAudio;
 static int32_t native_audio_stats[16], native_mic_stats[16], native_audio_passed;
 static std::vector<std::vector<uint8_t>> replies;
+static std::vector<std::vector<uint8_t>> startupReplies;
 static std::vector<uint32_t> handled;
 static std::vector<uint8_t> sent;
 static int sendResult;
@@ -40,12 +42,34 @@ static void IOSleep(unsigned ms) { clockMs += ms; }
 static void fail(int stage) { failedStage = stage; }
 static int sheng_adsp_send(void *, const void *, uint32_t);
 static void handle(const ArAnswer &a) { handled.push_back(a.opcode); }
+static const struct { unsigned available, subgraph_count, firmware_count; } native_stock_audio = {};
+static char lastLog[512];
+static void IOLog(const char *format, ...) __attribute__((format(printf, 1, 2)));
+static void IOLog(const char *format, ...) {
+    va_list ap;
+    va_start(ap, format);
+    std::vsnprintf(lastLog, sizeof lastLog, format, ap);
+    va_end(ap);
+}
+static unsigned dpCheck;
+#if XNU_TARGET_OS_OSX
+static bool PE_parse_boot_argn(const char *key, void *value, int length) {
+    CHECK(!std::strcmp(key, "dp-audio-check") && length == sizeof dpCheck);
+    if (dpCheck == UINT32_MAX) return false;
+    std::memcpy(value, &dpCheck, sizeof dpCheck);
+    return true;
+}
+#endif
 #include "audio-command-production.inc"
 
 static int sheng_adsp_send(void *, const void *data, uint32_t size) {
     const auto *bytes = static_cast<const uint8_t *>(data);
     ++sendCount;
     sent.assign(bytes, bytes + size);
+    if (!sendResult && sendCount <= startupReplies.size()) {
+        const auto &r = startupReplies[sendCount - 1];
+        dspReceive(nullptr, r.data(), (uint32_t)r.size());
+    }
     if (!sendResult) for (const auto &reply : replies) dspReceive(nullptr, reply.data(), (uint32_t)reply.size());
     return sendResult;
 }
@@ -55,7 +79,11 @@ static void reset() {
     std::memset(native_audio_stats, 0, sizeof native_audio_stats);
     std::memset(native_mic_stats, 0, sizeof native_mic_stats);
     native_audio_passed = 0; clockMs = 0; sendResult = 0; sendCount = 0; failedStage = 0;
-    replies.clear(); handled.clear(); sent.clear();
+    replies.clear(); startupReplies.clear(); handled.clear(); sent.clear();
+    dpCheck = UINT32_MAX;
+#if XNU_TARGET_OS_OSX
+    gDpAudioBootAmdb = nullptr;
+#endif
     gAudio.playback.endpoint=AR_IID_PLAY_SHMEM; gAudio.capture.endpoint=AR_IID_CAP_SHMEM;
 }
 static void put32(std::vector<uint8_t> &b, size_t at, uint32_t v) {
@@ -88,7 +116,63 @@ static std::vector<uint8_t> getReply(uint32_t token, uint32_t mid, uint32_t pres
     put32(p, 36, present); put32(p, 40, 2); put32(p, 44, 7);
     return reply(AR_OP_GET_CFG_DONE, token, AR_AMDB_IID, p);
 }
+static void testDpModule() {
+    constexpr uint32_t dp = 0x07001069u, dap = 0x100108dbu;
+    for (unsigned arg : {UINT32_MAX, 0u, 2u, 1u}) {
+        reset();
+        dpCheck = arg;
+        startupReplies = {getReply(1, AR_MOD_PCM_CNV), getReply(2, dap), getReply(3, dp)};
+        probeAudioModules();
+        const bool enabled = XNU_TARGET_OS_OSX && arg == 1;
+        CHECK(sendCount == (enabled ? 3u : 2u) && !gAudio.ringCount);
+        uint8_t packet[96];
+        CHECK(ar_amdb_module_version(packet, sizeof packet, kPort, sendCount, enabled ? dp : dap) == sizeof packet);
+        CHECK(sent.size() == sizeof packet && !std::memcmp(sent.data(), packet, sizeof packet));
+#if XNU_TARGET_OS_OSX
+        CHECK(!std::strcmp(sheng_audio_dp_boot_amdb(), enabled ? "present" : "unqueried"));
+        if (enabled) {
+            CHECK(std::strstr(lastLog, "boot-amdb=present status=0") && std::strstr(lastLog, "version=2.7"));
+            probeDpAudioModule(ArModulePresent);
+            CHECK(sendCount == 3 && !std::strcmp(sheng_audio_dp_boot_amdb(), "present"));
+        }
+#endif
+    }
+#if XNU_TARGET_OS_OSX
+    for (const auto &pcm : {getReply(1, AR_MOD_PCM_CNV, 0), getReply(1, dp), basic(AR_OP_GET_CFG, 1, AR_AMDB_IID, 7)}) {
+        reset(); dpCheck = 1;
+        startupReplies = {pcm, getReply(2, dap)};
+        probeAudioModules();
+        CHECK(sendCount == 2 && !std::strcmp(sheng_audio_dp_boot_amdb(), "skipped"));
+    }
+    auto badVersion = getReply(1, dp);
+    put32(badVersion, GPR_HEADER_BYTES + 32, 2); // Dynamic-link error with the presence bit set.
+    const auto check = [](const std::vector<uint8_t> &r, const char *label) {
+        reset(); dpCheck = 1;
+        native_audio_stats[1] = 23;
+        replies = {r};
+        probeDpAudioModule(ArModulePresent);
+        CHECK(sendCount == 1 && !std::strcmp(sheng_audio_dp_boot_amdb(), label));
+        CHECK(native_audio_stats[1] == 23 && !failedStage && !gAudio.handle);
+    };
+    check(getReply(1, dp, 0), "absent");
+    check(getReply(1, AR_MOD_PCM_CNV), "invalid");
+    check(badVersion, "failed");
+    CHECK(std::strstr(lastLog, "error=0x2 module-valid=1 raw-present=1"));
+    check(basic(AR_OP_GET_CFG, 1, AR_AMDB_IID, 6), "failed");
+    check(basic(AR_OP_GET_CFG, 1, AR_AMDB_IID), "failed");
+    CHECK(clockMs >= 100 && clockMs <= 110 && std::strstr(lastLog, "status=-60"));
+    // A late query answer must not satisfy the next speaker command or update the snapshot.
+    auto b = request(AR_OP_GRAPH_START, nextToken());
+    replies = {getReply(1, dp), basic(AR_OP_GRAPH_START, 2, AR_APM_IID)};
+    CHECK(command((uint32_t)b.size(), b.data(), AR_OP_GRAPH_START));
+    CHECK(sendCount == 2 && !gAudio.ringCount && !std::strcmp(sheng_audio_dp_boot_amdb(), "failed"));
+    reset(); dpCheck = 1; sendResult = -1;
+    probeDpAudioModule(ArModulePresent);
+    CHECK(!clockMs && sendCount == 1 && !std::strcmp(sheng_audio_dp_boot_amdb(), "failed"));
+#endif
+}
 int main() {
+    testDpModule();
     reset();
     std::vector<uint8_t> full(kMessage + 1, 0x5a);
     dspReceive(nullptr, nullptr, kMessage);

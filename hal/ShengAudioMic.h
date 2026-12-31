@@ -41,20 +41,21 @@ static inline float sheng_mic_linear_gain(float scalar)
 
 /* Read `frames` mono samples starting at timeline `sample_time` from `ring` (capacity `ring_frames`),
  * applying `linear_gain` with [-1.0f, 1.0f] saturation. Returns 1 if any requested frame was past
- * `in_written` or if `input_ready` is 0 (a miss), otherwise 0. Uncaptured frames are zero-filled. */
+ * `in_written`, overwritten, or unavailable. Uncaptured frames are zero-filled. */
 static inline uint32_t sheng_mic_read_frames(const int16_t *ring, uint32_t ring_frames, uint64_t in_written,
                                              uint32_t input_ready, uint64_t sample_time, uint32_t frames,
                                              float linear_gain, float *dst)
 {
     if (!dst || !frames) return 0;
-    if (!ring || !ring_frames || !input_ready) {
+    if (!ring || !ring_frames || !input_ready || !isfinite(linear_gain) || sample_time > UINT64_MAX - frames) {
         for (uint32_t i = 0; i < frames; ++i) dst[i] = 0.0f;
         return 1;
     }
-    const uint32_t missed = (sample_time > in_written || frames > in_written - sample_time) ? 1u : 0u;
+    const uint64_t oldest = in_written > ring_frames ? in_written - ring_frames : 0;
+    const uint32_t missed = sample_time < oldest || sample_time + frames > in_written;
     for (uint32_t i = 0; i < frames; ++i) {
         const uint64_t t = sample_time + i;
-        if (t < in_written) {
+        if (t >= oldest && t < in_written) {
             float v = ((float)ring[t % ring_frames] / 32768.0f) * linear_gain;
             if (v > 1.0f) v = 1.0f;
             else if (v < -1.0f) v = -1.0f;

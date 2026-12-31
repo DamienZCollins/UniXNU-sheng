@@ -3,8 +3,8 @@
 
 Run without the cross-compiler on PATH. These are model tests; none touches hardware.
 """
+import argparse
 import subprocess
-import sys
 import tempfile
 from pathlib import Path
 
@@ -12,6 +12,11 @@ ROOT = Path(__file__).resolve().parents[1]
 SPI = ROOT / 'drivers/QcomGeniSpi'
 if not (SPI / 'GeniSpi.c').is_file():
     SPI = ROOT.parent / 'UniXNU/drivers/QcomGeniSpi'
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument('--spi', type=Path, default=SPI, help='Path to the pinned QcomGeniSpi checkout')
+SPI = parser.parse_args().spi.resolve()
+if not (SPI / 'GeniSpi.c').is_file():
+    parser.error(f'No GeniSpi.c under {SPI}. Pass --spi /path/to/QcomGeniSpi')
 FW = ROOT / '.cache/firmware/novatek/novatek_nt36532_n81a_fw_csot.bin'
 CASES = [
     ('geni-spi', [SPI / 'Test/geni-spi.c', SPI / 'GeniSpi.c'], []),

@@ -30,6 +30,7 @@ extern "C" int armcpu_spi_share(uint32_t,void(*)(void *),void *);
 extern "C" int armcpu_spi_mask(uint32_t,bool);
 extern "C" volatile int native_gpu_addon_stage;
 extern "C" volatile uint32_t native_wifi_stats[29];
+extern "C" int sheng_wifi_sta_2ghz(void) __attribute__((weak_import));
 extern "C" {
 volatile uint64_t native_bluetooth_stats[32];
 uint8_t native_bluetooth_boot_rx[512];
@@ -49,6 +50,17 @@ volatile uint64_t native_bluetooth_ibs[8];
 /* Per HCI discovery command: sent, completed, status; then received report counts. */
 volatile uint32_t native_bluetooth_discovery[18];
 }
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+#include "ShengPenBle.h"
+static ShengPenBle gPenBle;
+extern "C" int sheng_pen_ble_adv_target(uint8_t mac_le[6], uint32_t *profile_idx) __attribute__((weak_import));
+extern "C" unsigned sheng_pen_ble_event(const uint8_t *e, unsigned n, uint8_t *out, unsigned cap) {
+    if (!gPenBle.enabled) return 0;
+    qbt_stylus_adv_target dock = {};
+    dock.has_mac = &sheng_pen_ble_adv_target && sheng_pen_ble_adv_target(dock.mac_le, &dock.profile_idx);
+    return sheng_pen_ble_fix(&gPenBle, &dock, e, n, out, cap);
+}
+#endif
 namespace {
 struct bt_hci_trace *hci_trace;
 void traceHci(void *, bool tx, uint8_t type, const uint8_t *data, size_t length) {
@@ -67,7 +79,8 @@ struct Bluetooth {
     struct qbt *core;
     uint64_t rx_sequence;
     uint32_t pending,rx_wake,power_request,started;
-    uint32_t awdl_coex_want,awdl_coex_applied;
+    uint32_t awdl_coex_want;
+    bool sta_coex;
     volatile uint32_t sleep_requested,sleep_seq,sleep_acked;
     unsigned log,baud;
     uint8_t address[6];
@@ -400,6 +413,13 @@ int powerOn() {
         native_bluetooth_boot_state[1]=__atomic_load_n(&native_bluetooth_boot_rx_length,__ATOMIC_ACQUIRE);
     }
     e=qbt_boot(bt.core,3200000,bt.address);bt.initializing=false;
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    // Drop learned identities and connection handles after a controller reset.
+    gPenBle = {};
+    unsigned mode = 0;
+    if (!e && PE_parse_boot_argn("touch-pen", &mode, sizeof mode) && mode >= 1u && mode <= 6u)
+        gPenBle.enabled = 1u;
+#endif
     if(bt.log>=2) {
         static const uint32_t regs[]={0x40,0x610,0x640,0xc40,0xd40,0x800,0xd54};
         native_bluetooth_boot_state[2]=linePins();
@@ -410,9 +430,17 @@ int powerOn() {
     }
     return e;
 }
+// The UART worker owns both H4 delivery and these service transitions.
+void setServiceOnWorker(bool active) {
+    qbt_set_service(bt.core, active);
+    bt.service = active;
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    if (!active) sheng_pen_ble_reset(&gPenBle);
+#endif
+}
 int powerOff() {
     if(!bt.powered)return 0;
-    qbt_set_service(bt.core,false);bt.service=false;
+    setServiceOnWorker(false);
     int e=0;
     if(bt.geni.state!=QBT_GENI_OFF) {
         if(bt.gated){int resumed=clockVote(nullptr,true);if(!e)e=resumed;}
@@ -443,6 +471,13 @@ void powerResult(bool enabled,int error) {
     printf("[bluetooth] power=%u result=%d baud=%u\n",enabled,error,info.baud);
     if(error && bt.geni.error)printf("[bluetooth uart] error=%d irq=%x/%x/%x/%x\n",bt.geni.error,bt.geni.fault_irq[0],bt.geni.fault_irq[1],bt.geni.fault_irq[2],bt.geni.fault_irq[3]);
 }
+// qbt_boot resets the core's coex bit on every controller boot. The core
+// already deduplicates updates, so do not cache its applied state here.
+void syncRadioCoex(bool sampleStation) {
+    if (sampleStation) bt.sta_coex = sheng_wifi_sta_2ghz && sheng_wifi_sta_2ghz();
+    const bool awdl = __atomic_load_n(&bt.awdl_coex_want, __ATOMIC_ACQUIRE) != 0u;
+    qbt_set_wifi_coex(bt.core, bt.sta_coex || awdl);
+}
 void sleepQuiesceOnWorker() {
     if (!bt.sleep_quiesced) {
         if (bt.powered) {
@@ -451,11 +486,14 @@ void sleepQuiesceOnWorker() {
                 if (ce == 0) {
                     bt.sleep_gated_by_us = true;
                 } else {
-                    // Fallback if IBS clockVote raced with active traffic: force UART14 DMA quiesce before platform sleep.
+                    // A busy IBS vote may have restarted DMA. Only gate a
+                    // confirmed stop, never an active or cancelling transfer.
                     if (bt.geni.state == QBT_GENI_RUN) (void)quiesce();
                     irqMask(nullptr, true);
-                    uwr(nullptr, 0x2ac, 0x80000001u);
-                    if (bt.clocked && serialClock(false)) bt.gated = true;
+                    if (bt.clocked && bt.geni.state == QBT_GENI_STOPPED) {
+                        uwr(nullptr, 0x2ac, 0x80000001u);
+                        if (serialClock(false)) bt.gated = true;
+                    }
                     bt.sleep_gated_by_us = true;
                 }
             } else {
@@ -472,10 +510,16 @@ void sleepResumeOnWorker() {
     if (!bt.powered) {bt.sleep_gated_by_us = false; return;}
     if (bt.sleep_gated_by_us) {
         bt.sleep_gated_by_us = false;
-        if (bt.gated) (void)clockVote(nullptr, true);
-        else if (bt.geni.state == QBT_GENI_STOPPED) (void)qbt_geni_resume(&bt.geni);
-        irqMask(nullptr, false);
+        // qbt_geni_resume unmasks the IRQ after rearming RX. If the
+        // clock or DMA restart fails, let the worker retire the transport.
+        int error = 0;
+        if (bt.gated) error = clockVote(nullptr, true);
+        else if (bt.geni.state == QBT_GENI_STOPPED) error = qbt_geni_resume(&bt.geni);
+        else if (bt.clocked && bt.geni.state == QBT_GENI_RUN) irqMask(nullptr, false);
+        else error = bt.geni.error ? bt.geni.error : -EIO;
+        if (error) { qbt_fail(bt.core, error); return; }
     }
+    syncRadioCoex(true);
 }
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 IONotifier *gBtSleepNotifier;
@@ -525,12 +569,15 @@ void worker(void *,wait_result_t) {
         }
         if (bt.sleep_quiesced) sleepResumeOnWorker();
         uint32_t command=__atomic_exchange_n(&bt.power_request,0u,__ATOMIC_ACQ_REL);
+        // A power-off can race the delayed close, including during sleep.
+        // Retire the old deadline before accepting another power-on.
+        if (!bt.powered || command == 2u) closeAt = 0;
         if(command){e=command==1?powerOn():powerOff();if(e && command==1)(void)powerOff();powerResult(command==1,e);}
         if(bt.powered) {
             pump(nullptr);bool active=qbt_transport_active();
-            if(active!=bt.service){qbt_set_service(bt.core,active);bt.service=active;closeAt=active?0:nowNs(nullptr)+500000000ULL;}
-            uint32_t wantCoex=__atomic_load_n(&bt.awdl_coex_want,__ATOMIC_ACQUIRE);
-            if(wantCoex!=bt.awdl_coex_applied){bt.awdl_coex_applied=wantCoex;qbt_set_wifi_coex(bt.core,wantCoex!=0);}
+            const bool sampleStation = active && !bt.service;
+            if(active!=bt.service){setServiceOnWorker(active);closeAt=active?0:nowNs(nullptr)+500000000ULL;}
+            syncRadioCoex(sampleStation);
             uint8_t tx[2048];size_t room=qbt_transmit_capacity(bt.core);
             if(room>sizeof(tx))room=sizeof(tx);
             if(room){uint32_t n=qbt_transport_tx_take(tx,(uint32_t)room);if(n && qbt_transmit(bt.core,tx,n))e=-EIO;}
@@ -543,6 +590,7 @@ void worker(void *,wait_result_t) {
         }
         uint64_t t=nowNs(nullptr);
         if(t>=health) {
+            if (bt.powered && bt.service) syncRadioCoex(true);
             struct qbt_stats stats;qbt_get_stats(bt.core,&stats);
             native_bluetooth_stats[2]=bt.baud;native_bluetooth_stats[3]=stats.tx_bytes;native_bluetooth_stats[4]=stats.rx_bytes;
             native_bluetooth_stats[5]=bt.geni.stats.interrupts;native_bluetooth_stats[6]=stats.timeouts;native_bluetooth_stats[7]=stats.clock_sleeps;

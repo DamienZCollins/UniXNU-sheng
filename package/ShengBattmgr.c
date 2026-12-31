@@ -201,7 +201,11 @@ static void advance(ShengBattmgr *b)
 
 void sheng_battmgr_refresh(ShengBattmgr *b, int slow)
 {
-    if (b->cursor != NO_CYCLE) {b->refresh_wanted = 1 + (slow != 0); return;}
+    if (b->cursor != NO_CYCLE) {
+        /* A cover or charger notification cannot downgrade the slow refresh queued on wake. */
+        if (slow || !b->refresh_wanted) b->refresh_wanted = slow ? 2u : 1u;
+        return;
+    }
     b->keyboard_tries = 0;  /* periodic cycles retry an unacknowledged state, at most three sends per cycle */
     b->thermal_tries = 0;
     b->fcc_tries = 0;
@@ -213,7 +217,7 @@ void sheng_battmgr_refresh(ShengBattmgr *b, int slow)
 
 /* If a withheld success was the only reply, reasserting that same target
  * resolves the wait. A different target still needs the late-reply guard. */
-static void begin_thermal_write(ShengBattmgrTimeouts *late, uint32_t target)
+static void begin_write(ShengBattmgrTimeouts *late, uint32_t target)
 {
     if (late->withheld && late->count && late->target[late->count - 1u] == target) --late->count;
     late->withheld = 0;
@@ -222,16 +226,6 @@ static void begin_thermal_write(ShengBattmgrTimeouts *late, uint32_t target)
 uint32_t sheng_battmgr_next(ShengBattmgr *b, uint8_t out[SHENG_BATTMGR_REQUEST_BYTES])
 {
     if (sheng_battmgr_busy(b)) return 0;
-    if (b->keyboard_wanted >= 0 && b->keyboard_wanted != b->keyboard_acked && b->keyboard_tries < 3) {
-        header(out, SHENG_BATTMGR_OP_BOARD_SET);
-        put32(out + 12, 0);
-        put32(out + 16, SHENG_BATTMGR_KEYBOARD_PLUGIN);
-        put32(out + 20, (uint32_t)b->keyboard_wanted);
-        b->keyboard_in_flight = b->keyboard_wanted;
-        b->keyboard_acked = -1;  /* after a timeout the firmware may still have applied this write */
-        b->keyboard_tries++;
-        return SHENG_BATTMGR_REQUEST_BYTES;
-    }
     if (b->suspend_wanted >= 0 && b->suspend_wanted != b->suspend_acked && b->suspend_tries < SHENG_BATTMGR_SUSPEND_MAX_TRIES) {
         if (b->suspend_wanted == 1 && b->smart_chg_mode == 0) b->smart_chg_mode = 1;
         if (b->suspend_wanted == 0 && b->smart_chg_clear_stage == 0) b->smart_chg_clear_stage = 1;
@@ -252,7 +246,7 @@ uint32_t sheng_battmgr_next(ShengBattmgr *b, uint8_t out[SHENG_BATTMGR_REQUEST_B
         put32(out + 16, SHENG_BATTMGR_PROP_THERMAL_LEVEL);
         put32(out + 20, (uint32_t)b->thermal_wanted);
         b->thermal_in_flight = b->thermal_wanted;
-        begin_thermal_write(&b->late_thermal, (uint32_t)b->thermal_in_flight);
+        begin_write(&b->late_thermal, (uint32_t)b->thermal_in_flight);
         b->thermal_acked = -1;
         b->thermal_tries++;
         return SHENG_BATTMGR_REQUEST_BYTES;
@@ -263,9 +257,20 @@ uint32_t sheng_battmgr_next(ShengBattmgr *b, uint8_t out[SHENG_BATTMGR_REQUEST_B
         put32(out + 16, SHENG_BATTMGR_PROP_CHARGE_CURRENT);
         put32(out + 20, b->fcc_wanted);
         b->fcc_in_flight = b->fcc_wanted;
-        begin_thermal_write(&b->late_fcc, b->fcc_in_flight);
+        begin_write(&b->late_fcc, b->fcc_in_flight);
         b->fcc_acked = 0u;
         b->fcc_tries++;
+        return SHENG_BATTMGR_REQUEST_BYTES;
+    }
+    if (b->keyboard_wanted >= 0 && b->keyboard_wanted != b->keyboard_acked && b->keyboard_tries < 3) {
+        header(out, SHENG_BATTMGR_OP_BOARD_SET);
+        put32(out + 12, 0);
+        put32(out + 16, SHENG_BATTMGR_KEYBOARD_PLUGIN);
+        put32(out + 20, (uint32_t)b->keyboard_wanted);
+        b->keyboard_in_flight = b->keyboard_wanted;
+        begin_write(&b->late_keyboard, (uint32_t)b->keyboard_in_flight);
+        b->keyboard_acked = -1;  /* after a timeout the firmware may still have applied this write */
+        b->keyboard_tries++;
         return SHENG_BATTMGR_REQUEST_BYTES;
     }
     if (b->limit_due) {
@@ -298,14 +303,19 @@ static uint32_t wanted_limit(const ShengBattmgr *b, int port)
  * (6..8) ports; otherwise prefer RealType over UsbAdapter/UsbType for SDP/CDP limits, up to 3 tries. */
 static void check_limit(ShengBattmgr *b)
 {
+    /* The port type can outlive VBUS. Cached, failed or malformed reads cannot authorize a write. */
+    b->limit_due = 0;
+    if (!((b->valid >> BmUsbOnline) & 1u) || b->value[BmUsbOnline] != 1 ||
+        !((b->valid >> BmUsbLimit) & 1u) || b->value[BmUsbLimit] < 0) return;
     const int adap = (b->valid >> BmUsbAdapter) & 1u ? b->value[BmUsbAdapter] : 0;
-    if (adap == 6 || adap == 7 || adap == 8) return;
+    const int usb_type = (b->valid >> BmUsbType) & 1u ? b->value[BmUsbType] : 0;
+    if ((adap >= 6 && adap <= 8) || (usb_type >= 6 && usb_type <= 8)) return;
     const int real_type = (b->valid >> BmRealType) & 1u ? b->value[BmRealType] : 0;
-    const int port = real_type > 0 ? real_type : (adap > 0 ? adap : ((b->valid >> BmUsbType) & 1u ? b->value[BmUsbType] : 0));
+    const int port = real_type > 0 ? real_type : (adap > 0 ? adap : usb_type);
     if (port != b->limit_port) {b->limit_port = port; b->limit_tries = 0;}
     const uint32_t want = wanted_limit(b, port);
     if (!want || b->limit_tries >= 3) return;
-    if ((b->valid >> BmUsbLimit) & 1u && b->value[BmUsbLimit] >= (int32_t)want - 100000) return;  /* 100 mA under it: input limiting */
+    if (b->value[BmUsbLimit] >= (int32_t)want - 100000) return;  /* 100 mA under it: input limiting */
     b->limit_due = want;
 }
 
@@ -485,7 +495,10 @@ static int ambiguous_success(ShengBattmgrTimeouts *late, uint32_t target, int32_
 
 void sheng_battmgr_timeout(ShengBattmgr *b)
 {
-    if (b->keyboard_in_flight >= 0) {b->keyboard_in_flight = -1; b->keyboard_result = -60; b->timeouts++; return;}
+    if (b->keyboard_in_flight >= 0) {
+        remember_timeout(&b->late_keyboard, (uint32_t)b->keyboard_in_flight);
+        b->keyboard_in_flight = -1; b->keyboard_result = -60; b->timeouts++; return;
+    }
     if (b->suspend_in_flight >= 0) {
         const int8_t sent = b->suspend_in_flight;
         const uint32_t sent_val = b->suspend_in_flight_val;
@@ -536,8 +549,11 @@ int sheng_battmgr_receive(ShengBattmgr *b, const uint8_t *data, uint32_t length)
         if (length < 24) {b->ignored++; return BmIgnored;}
         const uint32_t prop = le32(data + 12);
         if (prop == SHENG_BATTMGR_KEYBOARD_PLUGIN) {
-            if (b->keyboard_in_flight < 0) {b->ignored++; return BmIgnored;}
-            b->keyboard_result = (int32_t)le32(data + 20);
+            const int32_t result = (int32_t)le32(data + 20);
+            if (b->keyboard_in_flight < 0 || ambiguous_success(&b->late_keyboard, (uint32_t)b->keyboard_in_flight, result)) {
+                b->ignored++; return BmIgnored;
+            }
+            b->keyboard_result = result;
             if (!b->keyboard_result) {
                 b->keyboard_acked = b->keyboard_in_flight;
                 b->keyboard_sets++;
@@ -668,18 +684,20 @@ void sheng_battmgr_snapshot(const ShengBattmgr *b, ShengBatterySnapshot *s)
 #define HAS(f) ((int)(((b->valid | b->charge_known) >> (f)) & 1u))
 #define V(f) (b->value[(f)])
     const int status = HAS(BmStatus) ? V(BmStatus) : 0;  /* POWER_SUPPLY_STATUS: 1 charging, 2 discharging, 3 not charging, 4 full */
-    s->present = HAS(BmPresent) ? V(BmPresent) != 0 : HAS(BmCapacity);
+    const int capacity_valid = HAS(BmCapacity) && V(BmCapacity) >= 0 && V(BmCapacity) <= 10000;
     s->external_known = HAS(BmUsbOnline);
     s->status_known = HAS(BmStatus);
     s->external = HAS(BmUsbOnline) && V(BmUsbOnline) != 0;
-    const int gauges = HAS(BmGauge1Remaining) && HAS(BmGauge1Full) && HAS(BmGauge2Remaining) && HAS(BmGauge2Full);
+    const int gauges = HAS(BmGauge1Remaining) && HAS(BmGauge1Full) && HAS(BmGauge2Remaining) && HAS(BmGauge2Full) &&
+                       V(BmGauge1Remaining) >= 0 && V(BmGauge2Remaining) >= 0 && V(BmGauge1Full) > 0 && V(BmGauge2Full) > 0;
     const int64_t remaining = gauges ? (int64_t)(uint32_t)V(BmGauge1Remaining) + (uint32_t)V(BmGauge2Remaining) : 0;
     const int64_t full = gauges ? (int64_t)(uint32_t)V(BmGauge1Full) + (uint32_t)V(BmGauge2Full) : 0;
-    int percent = full > 0 ? (int)((remaining * 100 + full / 2) / full) : HAS(BmCapacity) ? (V(BmCapacity) + 50) / 100 : 0;
-    s->percent = percent < 0 ? 0 : percent > 100 ? 100 : percent;
-    s->charge_known = full > 0 || HAS(BmCapacity);
+    const int64_t percent = full > 0 ? (remaining * 100 + full / 2) / full : capacity_valid ? (V(BmCapacity) + 50) / 100 : 0;
+    s->percent = percent > 100 ? 100 : (int)percent;
+    s->charge_known = full > 0 || capacity_valid;
+    s->present = HAS(BmPresent) ? V(BmPresent) != 0 : s->charge_known;
     s->voltage_mv = HAS(BmVoltage) ? V(BmVoltage) / 1000 : 0;
-    s->current_ma = HAS(BmCurrent) ? -V(BmCurrent) / 1000 : 0;
+    s->current_ma = HAS(BmCurrent) ? -(V(BmCurrent) / 1000) : 0;
     int adapter = 0;
     if (s->external) {
         adapter = HAS(BmUsbAdapter) && V(BmUsbAdapter) > 0 ? V(BmUsbAdapter) : HAS(BmUsbType) ? V(BmUsbType) : 0;
@@ -693,9 +711,9 @@ void sheng_battmgr_snapshot(const ShengBattmgr *b, ShengBatterySnapshot *s)
     s->charging = s->external && status == 1 && !sdp_net_discharge && !bypass_holding;
     s->fully_charged = s->external && (status == 4 || s->percent == 100);
     s->warn = s->present && s->external_known && !s->external && s->charge_known && s->percent <= 10;
-    s->critical = s->present && s->external_known && !s->external && s->percent <= 2;
+    s->critical = s->warn && s->percent <= 2;
     /* -40 to 90 C; the firmware answers a fixed out-of-range value when it has no reading */
-    s->temperature_valid = HAS(BmTemperature) && V(BmTemperature) >= -4000 && V(BmTemperature) <= 9000;
+    s->temperature_valid = HAS(BmTemperature) && sheng_battmgr_temperature_valid(V(BmTemperature));
     s->temperature = s->temperature_valid ? V(BmTemperature) : 0;
     s->raw_mah = gauges && remaining > 0 ? (int)(remaining > 100000 ? remaining / 1000 : remaining)
                                          : HAS(BmCharge) ? V(BmCharge) / 1000 : 0;

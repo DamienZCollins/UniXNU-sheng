@@ -113,6 +113,25 @@ typedef struct {
     uint32_t switches, reverts, restores, rechecks;
 } ShengPanelRateState;
 
+// Only the two stock rates above. A still desktop must remain unchanged for
+// five seconds. A frame, pen, finger, external scanout or resume cancels idle.
+typedef struct {
+    uint64_t active_ms;
+    uint32_t presents, pen;
+    int initialized;
+} ShengPanelActivity;
+
+static inline uint32_t sheng_panel_idle_target(ShengPanelActivity *a, uint64_t now_ms, uint32_t presents,
+                                                uint32_t pen, int contact, int external, int resume)
+{
+    if (!a->initialized || now_ms < a->active_ms || a->presents != presents || a->pen != pen ||
+        contact || external || resume) a->active_ms = now_ms;
+    a->presents = presents;
+    a->pen = pen;
+    a->initialized = 1;
+    return now_ms - a->active_ms >= 5000u ? 60u : 120u;
+}
+
 static inline uint32_t sheng_panel_rate_intf(unsigned link) {return link ? SHENG_PANEL_RATE_INTF2 : SHENG_PANEL_RATE_INTF1;}
 
 static inline void sheng_panel_rate_capture(const ShengPanelRateIo *io, ShengPanelRateRegs *r)

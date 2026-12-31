@@ -28,6 +28,9 @@ enum {ShengAudioStartOutput = 0, ShengAudioStopOutput = 1, ShengAudioStartInput 
  * sets it to this board's timer frequency. */
 enum {ShengAudioSetHostClock = 4};
 enum {ShengAudioOutputRunning = 1u << 0, ShengAudioInputRunning = 1u << 1, ShengAudioOutputReady = 1u << 2, ShengAudioInputReady = 1u << 3};
+/* Optional macOS input controls in the existing state word. Older HALs leave
+ * the gate disabled. Bit 4 remains the speaker mute command. */
+enum {ShengAudioMicGate = 1u << 5};
 
 typedef struct {
     uint32_t magic, version;

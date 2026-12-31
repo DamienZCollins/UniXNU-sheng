@@ -25,6 +25,11 @@ static void test_status(void) {
   const uint32_t none[3] = {410, 420, 430};
   mc = 7;
   assert(!thermal_pick(none, 3, &mc) && mc == 7);
+  const uint32_t empty[3] = {0, 0, 0}, missing[3] = {UINT32_MAX, UINT32_MAX, UINT32_MAX};
+  const uint32_t zero[1] = {THERMAL_STATUS_VALID};
+  assert(!thermal_pick(empty, 3, &mc) && mc == 7);
+  assert(!thermal_pick(missing, 3, &mc) && mc == 7);
+  assert(thermal_pick(zero, 1, &mc) && mc == 0);
   assert(!thermal_pick(none, 1, &mc));                             // one read without the valid bit is no reading
 
   assert(!thermal_sensor_enabled(0, 0));

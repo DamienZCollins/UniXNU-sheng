@@ -1323,6 +1323,10 @@
   "__ZN17IOHIDEventService11handleStartEP9IOService": "0xfffffe000ab5765c",
   "__ZN17IOHIDEventService10handleStopEP9IOService": "0xfffffe000ab57668",
   "__ZN17IOHIDEventService19setSystemPropertiesEP12OSDictionary": "0xfffffe000ab56710",
-  "__ZN17IOHIDEventService13dispatchEventEP10IOHIDEventj": "0xfffffe000ab59538"
+  "__ZN17IOHIDEventService13dispatchEventEP10IOHIDEventj": "0xfffffe000ab59538",
+  "__ZN10IOHIDEvent14digitizerEventEyjjbjiiiiiij": "0xfffffe000ab65a74",
+  "__ZN10IOHIDEvent15setIntegerValueEjij": "0xfffffe000ab6a83c",
+  "__ZN10IOHIDEvent13setFixedValueEjij": "0xfffffe000ab6c0ac",
+  "__ZN10IOHIDEvent11appendChildEPS_": "0xfffffe000ab6672c"
  }
 }

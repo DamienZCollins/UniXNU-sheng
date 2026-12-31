@@ -2,7 +2,13 @@
 # One source-build entry point for a clean macOS checkout and Actions.
 set -euo pipefail
 umask 077
-[[ $# == 2 ]] || { echo 'Usage: bash scripts/build-maintenance.sh ORIGINAL_DATA_DBR NEW_OUTPUT_DIR' >&2; exit 2; }
+[[ $# == 2 || ( $# == 3 && $3 == --encoder ) ]] || {
+  echo 'Usage: bash scripts/build-maintenance.sh ORIGINAL_DATA_DBR NEW_OUTPUT_DIR [--encoder]' >&2
+  exit 2
+}
+# Never inherit an opt-in from a developer shell or runner.
+export UNIXNU_QCOM_IRIS_ENABLE_ENCODER=0
+if [[ ${3-} == --encoder ]]; then export UNIXNU_QCOM_IRIS_ENABLE_ENCODER=1; fi
 seed=$(python3 -c 'import os,sys;print(os.path.realpath(sys.argv[1]))' "$1")
 dest=$(python3 -c 'import os,sys;print(os.path.abspath(sys.argv[1]))' "$2")
 cd "$(dirname "$0")/.."
@@ -11,6 +17,7 @@ work="$device/../UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos"
 [[ ! -e "$dest" ]] || { echo "Select a new output directory" >&2; exit 1; }
 python3 scripts/maintenance-boot.py check-seed "$seed"
 [[ $(uname -s) == Darwin ]] || { echo 'Source packaging requires macOS and Xcode. See FORK.md for Windows repack.' >&2; exit 1; }
+python3 -B -I scripts/check-sheng-release.py --clean
 python3 - <<'PY'
 import pathlib, subprocess, tomllib
 pins = tomllib.loads(pathlib.Path('configs/companion-pins.toml').read_text())['companion']
