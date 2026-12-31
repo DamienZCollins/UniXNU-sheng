@@ -64,7 +64,10 @@ jobs:
       - name: Check the age recipient before requesting any private input
         shell: bash
         run: |
-          [[ "$SHENG_BOOT_RECIPIENT" =~ ^age1([a-z0-9]{58}|pq1[a-z0-9]{1952})$ ]] || {
+          # BSD regex repetition counts are bounded. Let age parse the full key.
+          export LC_ALL=C
+          [[ ( ${#SHENG_BOOT_RECIPIENT} -eq 62 && $SHENG_BOOT_RECIPIENT =~ ^age1[a-z0-9]+$ ) ||
+             ( ${#SHENG_BOOT_RECIPIENT} -eq 1959 && $SHENG_BOOT_RECIPIENT =~ ^age1pq1[a-z0-9]+$ ) ]] || {
             echo 'Set SHENG_BOOT_RECIPIENT to a single age public key.' >&2
             exit 1
           }
