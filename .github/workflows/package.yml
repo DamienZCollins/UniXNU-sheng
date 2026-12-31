@@ -24,6 +24,9 @@ jobs:
           path: device
           submodules: recursive
           persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
       - name: Prepare image verifier and read companion pins
         id: pins
         run: |
@@ -42,6 +45,7 @@ jobs:
       - name: Verify the existing installation seed before building
         env:
           GH_TOKEN: ${{ github.token }}
+          SHENG_SEED_URL: ${{ secrets.SHENG_SEED_URL }}
         run: |
           python3 device/scripts/maintenance-boot.py restore "$RUNNER_TEMP/data.dbr"
           python3 device/scripts/maintenance-boot.py check-seed "$RUNNER_TEMP/data.dbr"

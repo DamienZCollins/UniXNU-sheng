@@ -11,6 +11,8 @@ import struct
 import subprocess
 import tempfile
 import tomllib
+import urllib.parse
+import urllib.request
 import zipfile
 import zlib
 
@@ -164,20 +166,43 @@ def repack(image, old):
     return result
 
 
+def read_original_url(url):
+    # An optional operator-supplied, expiring URL can recover an expired
+    # artifact. Never forward GitHub credentials, print the URL or follow redirects.
+    class Direct(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *args, **kwargs):
+            return None
+
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        require(parsed.scheme == 'https' and parsed.hostname and parsed.username is None,
+                'Expected direct HTTPS')
+        with urllib.request.build_opener(Direct).open(url, timeout=90) as response:
+            data = response.read(21844145)
+    except (OSError, ValueError):
+        raise SystemExit('Original seed URL unavailable. Use a private direct HTTPS link.') from None
+    require(digest(data) == SEED_SHA, 'Original seed digest mismatch')
+    return data
+
+
 def fetch_seed():
     # Accept only our own previous successful jobs on this branch, or the
     # individually pinned archive whose seed was verified by the original CI.
     require(os.environ.get('GITHUB_REPOSITORY') == FORK, 'Must run in the owning fork')
+    url = os.environ.pop('SHENG_SEED_URL', '').strip()
+    if url:
+        return read_original_url(url)
+
     def api(path):
         return subprocess.check_output(['gh', 'api', f'repos/{FORK}/actions/{path}'])
     artifacts = json.loads(api('artifacts?name=sheng-8gb-boot&per_page=100'))['artifacts']
     for item in artifacts:
         run = item['workflow_run']
-        if item['expired'] or run['head_branch'] != BRANCH:
+        if item['expired'] or not run or run['head_branch'] != BRANCH:
             continue
         job = json.loads(api(f"runs/{run['id']}"))
-        if (job['conclusion'] == 'success' and job['event'] in ('push', 'workflow_dispatch')
-                and job['path'] in ('.github/workflows/boot-8gb.yml', '.github/workflows/package.yml')
+        if (job['conclusion'] == 'success' and job['event'] == 'workflow_dispatch'
+                and job['path'] == '.github/workflows/package.yml'
                 and run['head_repository_id'] == run['repository_id']):
             artifact_id, expected = item['id'], item['digest']
             break
@@ -211,13 +236,14 @@ def main():
         require(digest(args.path.read_bytes()) == SEED_SHA, 'Missing or incorrect installation seed')
         print('Original seed verified')
         return
+    require(PAGE < args.path.stat().st_size <= MAX, 'Unexpected boot image size')
     image = args.path.read_bytes()
     if args.action == 'verify':
-        config, _, _ = inspect(unpack(image)[-1])
-        verify_menu(config)
         expected = f'{digest(image)}  {NAME}'
         require(args.path.name == NAME and args.path.with_suffix('.img.sha256').read_text().strip() == expected,
                 'SHA256 sidecar mismatch')
+        config, _, _ = inspect(unpack(image)[-1])
+        verify_menu(config)
         print(expected, len(image), 'bytes. Menu, v4, 7 other files and original seed verified.')
         return
     old = args.action == 'repack'

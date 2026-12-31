@@ -22,6 +22,11 @@ next_action = ["Compare the effective status output whenever a profile, source o
 [[area.evidence]]
 kind = "source"
 reference = ".github/workflows/package.yml"
+result = "The job uses Python 3.12 and passes the optional seed URL secret only to the restore step. Local actionlint validation is independent of the repository dispatch permission."
+
+[[area.evidence]]
+kind = "source"
+reference = ".github/workflows/package.yml"
 result = "Manual dispatch on the maintenance branch requests the fixed 8 GiB source build. The job accepts no boot, identity, memory, or installation inputs. It uploads one boot image and its SHA256 sidecar."
 
 [[area.evidence]]
@@ -2152,6 +2157,11 @@ next_action = ["Attach artifact paths and exact source revisions to the next ima
 [[area.evidence]]
 kind = "source"
 reference = "scripts/maintenance-boot.py"
+result = "Restoration accepts a direct HTTPS response only with the pinned original seed digest. Tests reject invalid schemes, credentials in URLs, redirects and incorrect content. The verifier checks the SHA256 sidecar before unpacking."
+
+[[area.evidence]]
+kind = "source"
+reference = "scripts/maintenance-boot.py"
 result = "The boot-only job checks the original seed digest from run 52713372406 and the macOS 27.3 argument digest before publication. The menu omits the installation entry. The local repack accepts only the exact historical 8 GiB source image. The validator reopens the v4 image and compares the other seven files. This is a host check only."
 
 [[area.evidence]]
@@ -2491,7 +2501,7 @@ result = "Regenerated 29 methods, 211 names and the original bindings for slots 
 id = "diagnostics"
 status = "implemented"
 components = []
-paths = ["scripts/analyze-sheng-frame-timing.py", "tools/sheng-desk/*", "scripts/decode-*", "scripts/check-*", "scripts/probe-*", "scripts/audit-*", "scripts/read-*", "scripts/sheng-latency-report.py", "scripts/sheng-springboard-profile.py", "scripts/prepare-*", "scripts/data/**", "scripts/build-boot-progress.py", "package/tests/**", "package/*Tests*", "package/*Diag*", "package/*Diagnostic*", "package/*Export.h", "package/FairPlayIdentity.*", "package/*Probe*", "package/Boot*", "package/linux-log/**", "unixnu.lock", "scripts/build-linux-charge.py", "scripts/prepare-linux-charge-reader.py", "scripts/patch-xnu-entry-probe.py", "scripts/xnu-panic-screen.c", "package/linux-ref/**"]
+paths = ["scripts/maintenance-sample.sh", "scripts/analyze-sheng-frame-timing.py", "tools/sheng-desk/*", "scripts/decode-*", "scripts/check-*", "scripts/probe-*", "scripts/audit-*", "scripts/read-*", "scripts/sheng-latency-report.py", "scripts/sheng-springboard-profile.py", "scripts/prepare-*", "scripts/data/**", "scripts/build-boot-progress.py", "package/tests/**", "package/*Tests*", "package/*Diag*", "package/*Diagnostic*", "package/*Export.h", "package/FairPlayIdentity.*", "package/*Probe*", "package/Boot*", "package/linux-log/**", "unixnu.lock", "scripts/build-linux-charge.py", "scripts/prepare-linux-charge-reader.py", "scripts/patch-xnu-entry-probe.py", "scripts/xnu-panic-screen.c", "package/linux-ref/**"]
 inputs = ["Serial or framebuffer diagnostics, panic region, boot checkpoints and a recovery path."]
 configuration = ["boot-progress=2 enables checkpoints; source and image revisions accompany every log.", "On the iPadOS 27 native source path, log=1 plus boot-ui-trace=1 starts a separate process-capture worker. boot-ui-focus3=chronod adds the display-query client to backboardd and SpringBoard on iOS, and WindowServer and Finder on macOS. Arm64e return-address PAC is stripped for diagnostic stacks."]
 procedure = ["Run the existing check for the changed area and keep its command, output and input revision.", "Record the last completed checkpoint and the first failing operation; link the captured output."]
@@ -2499,6 +2509,11 @@ findings = ["The export fixture supplies process name and UID callbacks for the 
 completion = ["Each claimed milestone has a reproducible command, a matching source/image revision and an accessible result."]
 limits = ["Source references in this record describe implemented behavior. Host and device status require their respective evidence entries."]
 next_action = ["Add captured host or device evidence when repeating a checkpoint on a known image."]
+
+[[area.evidence]]
+kind = "source"
+reference = "scripts/maintenance-sample.sh"
+result = "Read-only sampling on macOS 27.3 records power status, selected charger fields, key store counters, wake and backlight counters, and 15 WindowServer CPU observations after the initial sample. No account names or device identifiers are reported."
 
 [[area.evidence]]
 kind = "source"
