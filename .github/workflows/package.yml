@@ -1,5 +1,5 @@
 name: sheng-8gb
-# Run this workflow on the maintenance branch only.
+# Only main may produce stable artifacts. Development is isolated on dev.
 on:
   workflow_dispatch:
     inputs:
@@ -22,7 +22,7 @@ concurrency:
 
 jobs:
   apps:
-    if: github.repository == 'DamienZCollins/UniXNU-sheng' && github.ref == 'refs/heads/sheng-8g-v112-aks-defaults-20261231'
+    if: github.repository == 'DamienZCollins/UniXNU-sheng' && github.ref == 'refs/heads/main'
     runs-on: macos-26
     timeout-minutes: 15
     steps:
@@ -54,7 +54,7 @@ jobs:
             ${{ runner.temp }}/apps/Sheng-Power.zip
             ${{ runner.temp }}/apps/Sheng-Tools.zip
   build:
-    if: github.repository == 'DamienZCollins/UniXNU-sheng' && github.ref == 'refs/heads/sheng-8g-v112-aks-defaults-20261231' && (inputs.selection == 'maintenance' || inputs.selection == 'encoder-experiment')
+    if: github.repository == 'DamienZCollins/UniXNU-sheng' && github.ref == 'refs/heads/main' && (inputs.selection == 'maintenance' || inputs.selection == 'encoder-experiment')
     runs-on: macos-26-intel
     timeout-minutes: 180
     env:
@@ -64,11 +64,18 @@ jobs:
       - name: Check the age recipient before requesting any private input
         shell: bash
         run: |
-          [[ "$SHENG_BOOT_RECIPIENT" =~ ^age1[a-z0-9]{58}$ ]] || {
+          [[ "$SHENG_BOOT_RECIPIENT" =~ ^age1([a-z0-9]{58}|pq1[a-z0-9]{1952})$ ]] || {
             echo 'Set SHENG_BOOT_RECIPIENT to a single age public key.' >&2
             exit 1
           }
-          command -v age >/dev/null || brew install --force-bottle age
+          mkdir -p "$RUNNER_TEMP/age-tools"
+          curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 --max-time 180 \
+            https://github.com/FiloSottile/age/releases/download/v1.4.0/age-v1.4.0-darwin-amd64.tar.gz \
+            -o "$RUNNER_TEMP/age.tar.gz"
+          echo "1e85787809b37cd1917f67029f47f47ee9c9940545beb1f60e08ee5feac3fade  $RUNNER_TEMP/age.tar.gz" | shasum -a 256 -c -
+          tar -xzf "$RUNNER_TEMP/age.tar.gz" -C "$RUNNER_TEMP/age-tools" age/age
+          export PATH="$RUNNER_TEMP/age-tools/age:$PATH"
+          echo "$RUNNER_TEMP/age-tools/age" >> "$GITHUB_PATH"
           age -r "$SHENG_BOOT_RECIPIENT" -o "$RUNNER_TEMP/recipient-check.age" </dev/null
       - uses: actions/checkout@v4
         with:
@@ -101,11 +108,26 @@ jobs:
           python3 device/scripts/check-sheng-slot-repair.py
           python3 device/scripts/check-sheng-recovery.py
           python3 device/scripts/check-sheng-trial.py --efi
-      - name: Verify the existing installation seed before building
+      - name: Verify encrypted installation input
         env:
-          SHENG_SEED_URL: ${{ secrets.SHENG_SEED_URL }}
+          INPUT_URL: ${{ secrets.SHENG_SEED_URL }}
+          TRANSFER_IDENTITY: ${{ secrets.SHENG_SEED_AGE_IDENTITY }}
         run: |
-          python3 device/scripts/maintenance-boot.py restore "$RUNNER_TEMP/data.dbr"
+          set -euo pipefail
+          umask 077
+          [[ "$INPUT_URL" == https://release-assets.githubusercontent.com/* ]]
+          [[ "$INPUT_URL" != *$'\n'* && "$INPUT_URL" != *$'\r'* && "$INPUT_URL" != *'"'* && "$INPUT_URL" != *\\* ]]
+          [[ "$TRANSFER_IDENTITY" == AGE-SECRET-KEY-* ]]
+          input_key=$(mktemp "$RUNNER_TEMP/key.XXXXXXXX")
+          trap 'rm -f "$input_key"' EXIT
+          printf '%s\n' "$TRANSFER_IDENTITY" > "$input_key"
+          unset TRANSFER_IDENTITY
+          # No redirects, token forwarding, shell logging or credential-bearing arguments.
+          printf 'url = "%s"\n' "$INPUT_URL" | env -u INPUT_URL curl --disable --silent --fail \
+            --proto '=https' --max-filesize 23000000 --max-time 120 --retry 2 --config - \
+            -o "$RUNNER_TEMP/input.age"
+          unset INPUT_URL
+          age -d -i "$input_key" -o "$RUNNER_TEMP/data.dbr" "$RUNNER_TEMP/input.age"
           python3 device/scripts/maintenance-boot.py check-seed "$RUNNER_TEMP/data.dbr"
       - uses: actions/checkout@v4
         with:
@@ -191,13 +213,29 @@ jobs:
             encoder-experiment) set -- --encoder ;;
             *) exit 2 ;;
           esac
-          bash device/scripts/build-maintenance.sh "$RUNNER_TEMP/data.dbr" "$RUNNER_TEMP/verified" "$@"
+          # The resolver can log the Data UUID, so keep the build log on the ephemeral runner.
+          # Only the authenticated recipient can inspect detailed build failures.
+          umask 077
+          bash device/scripts/build-maintenance.sh "$RUNNER_TEMP/data.dbr" "$RUNNER_TEMP/verified" "$@" \
+            >"$RUNNER_TEMP/maintenance.log" 2>&1 || {
+              age -r "$SHENG_BOOT_RECIPIENT" -o "$RUNNER_TEMP/failure.log.age" "$RUNNER_TEMP/maintenance.log"
+              echo "Build stopped. The encrypted diagnostic is available to its recipient."
+              exit 1
+            }
+      - name: Retain a private build diagnostic on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sheng-private-diagnostic
+          retention-days: 1
+          if-no-files-found: ignore
+          path: ${{ runner.temp }}/failure.log.age
       - name: Encrypt the verified boot, build record and checksum for the owner
         shell: bash
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP/verified"
-          tar -cf - boot-8gb.img boot-8gb.img.sha256 boot-8gb.json |
+          COPYFILE_DISABLE=1 tar -cf - boot-8gb.img boot-8gb.img.sha256 boot-8gb.json |
             age -r "$SHENG_BOOT_RECIPIENT" -o "$RUNNER_TEMP/sheng-8gb.tar.age"
       - uses: actions/upload-artifact@v4
         with:

@@ -8,8 +8,9 @@
 
 | 项目 | 维护方式 |
 | --- | --- |
-| `main` | 跟踪上游。2026-12-31 对齐 `d08f67e1`，与 v1.1.2 相同。不要用此分支构建日用镜像。 |
-| `sheng-8g-v112-aks-defaults-20261231` | 8 GB 维护分支。以 `2a3fb9c` 为共同起点，整合 AKS 默认参数、只读诊断及温控分支的保护逻辑和工具。 |
+| `main` | 8 GB 稳定版。当前以 `e164219` 的设备、驱动、工具和维护脚本为基线，手动触发云构建。 |
+| `dev` | 板端更新及其他研发。稳定工作流拒绝此分支。上游通过 `upstream/main` 单独追踪。 |
+| `sheng-8g-v112-aks-defaults-20261231` | 原维护分支。以 `2a3fb9c` 为共同起点，整合 AKS 默认参数、只读诊断及温控分支的保护逻辑和工具。 |
 | 温控分支（已删除） | 两笔提交已合入 `d1648bd`，可从该提交追溯实验历史。 |
 | 构建目标 | 8 GB RAM，16 KiB CPU 页，4 KiB GPU 页，NativeMetal。固定配套源码，见 [companion-pins.toml](configs/companion-pins.toml)、`feeds.toml` 和 `unixnu.lock`。 |
 | 已安装系统 | 沿用安装时的原始 Data 种子。默认 `aks-sls=3 aks-keybag=1 aks-data-identity=1`。不重新生成种子，不改身份。 |
@@ -119,10 +120,10 @@ python3 scripts/maintenance-boot.py verify ../artifacts/source-candidate/boot-8g
 
 ### GitHub Actions
 
-截至 2026-12-31，打包工作流仍为停用状态。本轮仅验证了本地逻辑。若日后恢复调度，仅使用[维护分支流程](.github/workflows/package.yml)。若出现 `init_data`、其他内存型号或系统选择，请停止并核对分支，`main` 上的通用流程没有本分支的限制。
+稳定打包只接受 `main` 上的手动请求。默认选择 `tools`。研发版不参与此工作流。
 
 - 工作流只接受手动选择。默认 `tools` 生成两个独立的临时签名应用 ZIP 及白名单纯文本 `Sheng-Tools.zip`，保留 7 天。应用任务不读取安装种子。
-- 只有 `maintenance` 和 `encoder-experiment` 请求镜像。镜像任务先校验仓库变量 `SHENG_BOOT_RECIPIENT` 的 [age](https://age-encryption.org/) 公钥，缺失或无效则在接触安装输入之前停止。私钥保留在本地。原始 `data.dbr` 的临时私有 HTTPS 直链由 Actions secret `SHENG_SEED_URL` 提供，仅在原种子恢复步骤读取，不跟随重定向，摘要不符即停止。
+- 只有 `maintenance` 和 `encoder-experiment` 请求镜像。先校验 `SHENG_BOOT_RECIPIENT` 的 age 收件公钥。原始 Data 只在内存中提取并加密传输，临时安装输入使用独立于本机收件密钥的密钥。工作流从受限 GitHub 资产的临时地址 `SHENG_SEED_URL` 读取密文，使用仅本次传输的 `SHENG_SEED_AGE_IDENTITY` 解密并核对原种子摘要。有效输入不得在任务日志中打印。任务不上传明文，失败诊断同样加密。
 - 镜像任务只上传 `sheng-8gb-encrypted`，保留 1 天。下载 GitHub 归档，提取其中的 `sheng-8gb.tar.age`，在仓库外的私有目录解密到新文件。核对 tar 内只有上述三个文件后再解包并使用独立摘要验证。任何情况下都不要上传私钥。
 
 ```bash
