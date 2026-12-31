@@ -31,7 +31,7 @@ iPadOS (`27` / `26` / `17`) 近期未维护，仍需测试。
 | 光线传感器 | ✅ 可用 | QMI/SNS ALS 自动亮度 |
 | Touch ID | ✅ 可用 | 原生 Touch ID（FPC1020 + `NativeTouchID` / `sheng-biometricd`，自动提取 TA） |
 | 按键与指示灯 | ✅ 可用 | 电源/音量键，状态 LED |
-| 摄像头 | ✅ 可用 | Virtual UVC 1.1 (物理 `QcomCamera` 需 `cam=1`) |
+| 摄像头 | ✅ 可用 | Virtual UVC 1.1。27.3 构建默认探测物理传感器，`cam=0` 可关闭探测。 |
 | Apple 服务 | ✅ 可用 | Apple ID / iCloud，App Store，AirPlay，Apple Music |
 
 ### 核对内屏实际图层数

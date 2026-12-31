@@ -442,6 +442,26 @@ static void test_usb_guard_sample_loss(void) {
     sheng_ct_step(&st, &in, &out);
     CHECK(!out.usb_hot && out.fcc_ua == SHENG_CT_FCC_DEFAULT_UA);
 
+    /* A live connector or pack can still tighten protection while AC/status
+     * remains uncertain. Neither can release the other guard during the gap. */
+    in.hold_limits = 1u;
+    in.usb_mc = 61000;
+    sheng_ct_step(&st, &in, &out);
+    CHECK(out.usb_hot && out.fcc_ua == 1000000u);
+    in.usb_mc = 50000;
+    in.battery_mc = 47000;
+    sheng_ct_step(&st, &in, &out);
+    CHECK(out.usb_hot && out.jeita_tier == 3u && out.fcc_ua == 300000u && out.thermal_level == 15u);
+    in.battery_mc = 30000;
+    for (unsigned tick = 0; tick < 5u; ++tick) {
+        sheng_ct_step(&st, &in, &out);
+        CHECK(out.usb_hot && out.jeita_tier == 3u && out.fcc_ua == 300000u && out.thermal_level == 15u);
+        CHECK(!out.write_due);
+    }
+    in.hold_limits = 0u;
+    sheng_ct_step(&st, &in, &out);
+    CHECK(!out.usb_hot && !out.jeita_tier && out.write_due && out.fcc_ua == SHENG_CT_FCC_DEFAULT_UA);
+
     /* Unplug resets all latches exactly once, even on the FCC-only path. */
     for (unsigned pack = 0; pack < 2u; ++pack) {
         sheng_ct_init(&st);
@@ -513,14 +533,138 @@ static void test_battmgr_op_battery_set(void) {
     CHECK(sheng_battmgr_next(&b, req) == 24u); sheng_battmgr_timeout(&b);
     CHECK(b.fcc_tries == 3u && sheng_battmgr_next(&b, req) == 0u);
 
-    /* New FCC value resets tries and succeeds cleanly on ACK. */
+    /* All three first replies could be late. With no late packets, the next
+     * refresh still converges, without resending the old target. */
     sheng_battmgr_set_fcc_ua(&b, 5000000u);
     CHECK(sheng_battmgr_next(&b, req) == 24u && le32_u(req + 20) == 5000000u);
     put32_u(resp + 12, SHENG_BATTMGR_PROP_CHARGE_CURRENT);
     put32_u(resp + 16, 5000000u);
     put32_u(resp + 20, 0u);
+    for (unsigned i = 0; i < 3; ++i) {
+        if (i) CHECK(sheng_battmgr_next(&b, req) == 24u && le32_u(req + 20) == 5000000u);
+        CHECK(sheng_battmgr_receive(&b, resp, sizeof resp) == BmIgnored);
+        CHECK(!b.fcc_acked && !b.fcc_sets && sheng_battmgr_busy(&b));
+        sheng_battmgr_timeout(&b);
+    }
+    CHECK(b.fcc_tries == 3u && !sheng_battmgr_next(&b, req));
+    sheng_battmgr_refresh(&b, 0);
+    CHECK(sheng_battmgr_next(&b, req) == 24u && le32_u(req + 20) == 5000000u);
     CHECK(sheng_battmgr_receive(&b, resp, sizeof resp) == BmAnswer);
-    CHECK(b.fcc_acked == 5000000u && b.fcc_sets == 1u && sheng_battmgr_next(&b, req) == 0u);
+    CHECK(b.fcc_acked == 5000000u && b.fcc_sets == 1u);
+}
+
+static void request_fcc(ShengBattmgr *b, uint32_t target) {
+    uint8_t req[24];
+    sheng_battmgr_set_fcc_ua(b, target);
+    CHECK(sheng_battmgr_next(b, req) == 24 && le32_u(req + 16) == SHENG_BATTMGR_PROP_CHARGE_CURRENT);
+    CHECK(le32_u(req + 20) == target);
+}
+
+static int respond_fcc(ShengBattmgr *b, uint32_t result) {
+    uint8_t resp[24] = {0};
+    put32_u(resp, SHENG_BATTMGR_OWNER);
+    put32_u(resp + 4, SHENG_BATTMGR_TYPE_REQUEST);
+    put32_u(resp + 8, SHENG_BATTMGR_OP_BATTERY_SET);
+    put32_u(resp + 12, SHENG_BATTMGR_PROP_CHARGE_CURRENT);
+    put32_u(resp + 20, result);
+    return sheng_battmgr_receive(b, resp, sizeof resp);
+}
+
+static void test_multiple_set_timeouts(void) {
+    ShengBattmgr b;
+    const uint32_t old = 22000000u, target = 1000000u;
+    for (unsigned seq = 0; seq < 3u; ++seq) {
+        sheng_battmgr_init(&b);
+        request_fcc(&b, old);
+        sheng_battmgr_timeout(&b);
+        /* Old success crossing a timeout on the new target, two old replies
+         * straddling a retry, and two different old limits, respectively. */
+        request_fcc(&b, seq == 0 ? target : seq == 1 ? old : 2000000u);
+        sheng_battmgr_timeout(&b);
+        if (seq == 1) {
+            request_fcc(&b, target);
+            CHECK(respond_fcc(&b, 0) == BmIgnored);
+            sheng_battmgr_timeout(&b);
+        }
+        request_fcc(&b, target);
+        CHECK(respond_fcc(&b, 0) == BmIgnored);
+        if (seq == 2) CHECK(respond_fcc(&b, 0) == BmIgnored);
+        CHECK(!b.fcc_acked && b.fcc_in_flight == target);
+        CHECK(respond_fcc(&b, 7) == BmAnswer && b.fcc_result == 7 && !b.fcc_acked);
+        request_fcc(&b, target);
+        CHECK(respond_fcc(&b, 0) == BmAnswer && b.fcc_acked == target && b.fcc_sets == 1);
+    }
+    /* A tighter target can supersede the retry immediately after a withheld success. */
+    sheng_battmgr_init(&b);
+    request_fcc(&b, old);
+    sheng_battmgr_timeout(&b);
+    request_fcc(&b, target);
+    CHECK(respond_fcc(&b, 0) == BmIgnored);
+    sheng_battmgr_timeout(&b);
+    request_fcc(&b, 300000u);
+    CHECK(respond_fcc(&b, 0) == BmIgnored && !b.fcc_acked);
+    CHECK(respond_fcc(&b, 7) == BmAnswer && b.fcc_result == 7 && !b.fcc_acked);
+    request_fcc(&b, 300000u);
+    CHECK(respond_fcc(&b, 0) == BmAnswer && b.fcc_acked == 300000u);
+    /* Same-value retries and later changes do not create an endless retry loop. */
+    sheng_battmgr_init(&b);
+    request_fcc(&b, old);
+    sheng_battmgr_timeout(&b);
+    request_fcc(&b, old);
+    CHECK(respond_fcc(&b, 0) == BmAnswer && b.fcc_acked == old);
+    request_fcc(&b, target);
+    CHECK(respond_fcc(&b, 0) == BmIgnored);
+    sheng_battmgr_timeout(&b);
+    request_fcc(&b, target);
+    CHECK(respond_fcc(&b, 0) == BmAnswer && b.fcc_acked == target);
+    request_fcc(&b, 300000u);
+    CHECK(respond_fcc(&b, 0) == BmAnswer && b.fcc_acked == 300000u);
+    uint8_t req[24];
+    for (unsigned i = 0; i < 3; ++i) {
+        request_fcc(&b, target);
+        CHECK(respond_fcc(&b, 7) == BmAnswer && b.fcc_result == 7 && !b.fcc_acked);
+    }
+    CHECK(!sheng_battmgr_next(&b, req) && b.errors == 3);
+}
+
+static void test_delayed_battery_set(void) {
+    /* Exercise the same sequence with an echoed value and a zero placeholder. */
+    for (int level = 0; level <= 1; ++level) {
+        for (int echo = 0; echo <= 1; ++echo) {
+            ShengBattmgr b;
+            uint8_t req[24], resp[24] = {0};
+            const uint32_t prop = level ? SHENG_BATTMGR_PROP_THERMAL_LEVEL : SHENG_BATTMGR_PROP_CHARGE_CURRENT;
+            const uint32_t old = level ? 3u : 5000000u, target = level ? 15u : 1000000u;
+            sheng_battmgr_init(&b);
+            if (level) sheng_battmgr_set_thermal_level(&b, (int)old);
+            else sheng_battmgr_set_fcc_ua(&b, old);
+            CHECK(sheng_battmgr_next(&b, req) == 24u && le32_u(req + 20) == old);
+            sheng_battmgr_timeout(&b);
+            if (level) sheng_battmgr_set_thermal_level(&b, (int)target);
+            else sheng_battmgr_set_fcc_ua(&b, target);
+            CHECK(sheng_battmgr_next(&b, req) == 24u && le32_u(req + 20) == target);
+            put32_u(resp, SHENG_BATTMGR_OWNER);
+            put32_u(resp + 4, SHENG_BATTMGR_TYPE_REQUEST);
+            put32_u(resp + 8, SHENG_BATTMGR_OP_BATTERY_SET);
+            put32_u(resp + 12, prop);
+            put32_u(resp + 16, echo ? old : 0u);
+            CHECK(sheng_battmgr_receive(&b, resp, 23) == BmIgnored);
+            CHECK(sheng_battmgr_receive(&b, resp, 24) == BmIgnored);
+            CHECK(b.thermal_acked == -1 && !b.fcc_acked && !b.fcc_sets && !b.thermal_sets);
+            CHECK(sheng_battmgr_busy(&b) && !sheng_battmgr_next(&b, req));
+
+            /* The actual negative reply still triggers a retry of the stricter target. */
+            put32_u(resp + 16, echo ? target : 0u);
+            put32_u(resp + 20, 1u);
+            CHECK(sheng_battmgr_receive(&b, resp, 24) == BmAnswer && b.errors == 1u);
+            CHECK(sheng_battmgr_next(&b, req) == 24u && le32_u(req + 20) == target);
+            put32_u(resp + 20, 0u);
+            CHECK(sheng_battmgr_receive(&b, resp, 24) == BmAnswer);
+            CHECK(level ? b.thermal_acked == (int)target && b.thermal_sets == 1u
+                        : b.fcc_acked == target && b.fcc_sets == 1u);
+            CHECK(!sheng_battmgr_next(&b, req));
+        }
+    }
 }
 
 static void test_thermal_bypass_v2(void) {
@@ -553,6 +697,8 @@ int main(void) {
     test_sic_bat_pid_all_profiles_and_jeita();
     test_usb_guard_sample_loss();
     test_battmgr_op_battery_set();
+    test_delayed_battery_set();
+    test_multiple_set_timeouts();
     test_thermal_bypass_v2();
     printf("PASS %u charge-thermal checks\n", g_checks);
     return 0;

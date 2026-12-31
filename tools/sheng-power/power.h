@@ -2,25 +2,31 @@
 // Parse only the sheng 27.3 board ABI. No app names, logs or identifying fields.
 #ifndef SHENG_POWER_METER_H
 #define SHENG_POWER_METER_H
+#include <string.h>
 
 typedef struct {
     int mode;           /* -1 unsupported, 0 normal, 1 low, 2 high */
     int console_ready;  /* expected running sheng governor and battery service */
-    int pack_valid, pack_centi;
+    int pack_age_supported, pack_stale, pack_valid, pack_centi;
     int usb_valid, usb_milli;
-    int external, charging;
+    int source_known, external, charging;
     int hot, pressure;  /* independent of the UI mode */
     int cpu_busy_pm;
-    int cpu_power;      /* most recent governor snapshot */
-    int observed, timer_present;
-    unsigned int tick, responses;
+    int cpu_live, cpu_power; /* most recent governor snapshot */
+    int observed;
+    unsigned int tick;  /* nonzero only for a valid USB reading */
 } PowerSample;
 
 typedef struct {
-    int known, advanced, pack_known, external;
-    unsigned int last_tick, last_responses;
-    double last_progress, pack_progress;
+    int known, advanced;
+    unsigned int last_tick;
+    double last_progress;
 } ChargeClock;
+
+/* Both sheng CTLTYPE_STRING exports count one trailing NUL. */
+static int power_text_valid(const char *buf, size_t length, size_t capacity) {
+    return buf && length > 1 && length <= capacity && !buf[length-1] && !memchr(buf,0,length-1);
+}
 
 static int same_field(const char *p, const char *end, const char *name) {
     while (*name && p < end && *name == *p) { ++name; ++p; }
@@ -44,8 +50,10 @@ static int value_in(const char *data, const char *row, const char *key,
                 while (q < end && *q == ' ') ++q;
                 const char *a = q;
                 while (q < end && *q!='=' && *q!=' ') ++q;
-                if (q == end) break;
-                if (*q == ' ') continue;
+                if (q == end || *q == ' ') {
+                    if (same_field(a,q,key)) return 0;
+                    continue;
+                }
                 const char *name_end = q++;
                 const char *num = q;
                 while (q < end && *q!=' ') ++q;
@@ -63,6 +71,7 @@ static int value_in(const char *data, const char *row, const char *key,
                     if (d >= radix || result > (0xffffffffLL-d)/radix) return 0;
                     result = result*radix + d;
                 }
+                if (neg && !result) return 0;
                 *out = neg ? -result : result;
                 found = 1;
             }
@@ -72,19 +81,25 @@ static int value_in(const char *data, const char *row, const char *key,
     return found;
 }
 
+/* Readback is independent of whether another mode change is currently allowed. */
+static int power_mode_confirmed(PowerSample s) {
+    return s.cpu_live && s.mode >= 0 && s.cpu_power == s.mode;
+}
+
 static PowerSample power_parse(const char *charge, const char *cpu, int mode) {
     PowerSample s = {0};
     s.mode = mode >= 0 && mode <= 2 ? mode : -1;
     s.pressure = s.cpu_busy_pm = s.cpu_power = -1;
     long long x = 0, y = 0, z = 0, flags = 0;
-    int live = value_in(cpu,"version=1","available",10,&x) && x == 1 &&
+    s.cpu_live = value_in(cpu,"version=1","available",10,&x) && x == 1 &&
         value_in(cpu,"version=1","mode",10,&x) && x == 4 &&
         value_in(cpu,"version=1","age_ns",10,&x) && x >= 0 && x <= 3000000000LL &&
         value_in(cpu,"version=1","panel_off",10,&x) && x == 0 &&
         value_in(cpu,"version=1","power_mode",10,&y) && y >= 0 && y <= 2 &&
         value_in(cpu,"version=1","thermal_level",10,&z) && z >= 0 && z <= 4;
-    if (live) {
+    if (s.cpu_live) {
         s.pressure = (int)z;
+        s.hot = s.pressure >= 2;
         s.cpu_power = (int)y;
         if (value_in(cpu,"version=1","busy_valid",10,&x) && x == 1 &&
             value_in(cpu,"d0","busy_pm",10,&x) && x >= 0 && x <= 1000 &&
@@ -96,12 +111,25 @@ static PowerSample power_parse(const char *charge, const char *cpu, int mode) {
         !value_in(charge,"battery:","fl",16,&flags) || !(flags & 1) || flags > 31 ||
         !value_in(charge,"battery:","ans",10,&x) || x <= 0 || x > 2147483647) return s;
     s.observed = 1;
-    s.responses = (unsigned int)x;
-    s.external = !!(flags & 2);
-    s.charging = s.external && (flags & 4) && !(flags & 8);
-    /* Zero is a legitimate temperature AND the kernel's missing-sample placeholder.
-     * Cross-check the independent raw field to disambiguate it. */
-    if (value_in(charge,"battery-raw:","valid",16,&z) && (z & (1u<<5)) &&
+    /* The battery snapshot can retain a previous USB state after a failed
+     * poll. Require BmUsbOnline and the matching current charger record. */
+    if (!value_in(charge,"battery-raw:","valid",16,&z)) return s;
+    s.source_known = ((flags & 2) || !(flags & (4 | 8))) &&
+                     (z & (1u<<7)) && value_in(charge,"charger:","on",10,&x) &&
+                     x == !!(flags & 2);
+    long long age = 0, inhibited = -1;
+    s.pack_age_supported = value_in(charge,"battery-raw:","temp_age_ms",10,&age);
+    if (s.pack_age_supported &&
+        (!value_in(charge,"battery-raw:","inhibited",10,&inhibited) || inhibited < -1 || inhibited > 1 ||
+         (inhibited == 1 && (!(flags & 2) || (flags & 4)))))
+        s.source_known = 0;
+    s.external = s.source_known && (flags & 2);
+    s.charging = s.external && (z & 1) && (flags & 4) && !(flags & 8);
+    /* Only the kernel knows when BmTemperature last succeeded. ans includes
+     * unrelated and failed replies. A completed cycle may lack a temperature.
+     * Older exports have no age, so keep their other readings read-only. */
+    s.pack_stale = s.source_known && s.pack_age_supported && age > (s.external ? 25000 : 80000);
+    if (s.source_known && s.pack_age_supported && age >= 0 && !s.pack_stale && (z & (1u<<5)) &&
         value_in(charge,"battery:","temp",10,&x) &&
         value_in(charge,"battery-raw:","temp",10,&y) &&
         x == y && x >= -4000 && x <= 9000) {
@@ -109,46 +137,31 @@ static PowerSample power_parse(const char *charge, const char *cpu, int mode) {
         s.pack_centi = (int)x;
     }
     if (s.external && value_in(charge,"charger-thermal:","fl",16,&flags)) {
-        s.hot = !!(flags & (16u | (3u << 10)));
-        if (value_in(charge,"charger-thermal:","ticks",10,&x) && x > 0 && x <= 2147483647) {
-            s.timer_present = 1;
-            s.tick = (unsigned int)x;
-            if ((flags & 3u) == 3u && (flags & (1u<<24)) &&
-                value_in(charge,"charger-thermal:","usb",10,&y) &&
-                y >= -40000 && y <= 125000) {
-                s.usb_valid = 1;
-                s.usb_milli = (int)y;
-                if (s.usb_milli > 55000) s.hot = 1;
-            }
+        if (flags & (16u | (3u << 10))) s.hot = 1;
+        if ((flags & 3u) == 3u && (flags & (1u<<24)) &&
+            value_in(charge,"charger-thermal:","ticks",10,&x) && x > 0 && x <= 2147483647 &&
+            value_in(charge,"charger-thermal:","usb",10,&y) && y >= -40000 && y <= 125000) {
+            if (flags & 4u) s.tick = (unsigned int)x;
+            s.usb_milli = (int)y;
+            if (s.usb_milli > 55000) s.hot = 1;
         }
     }
     /* Advisory UI limits only. Do not reprogram any charging thresholds. */
-    if (s.pressure >= 2 || (s.pack_valid && s.pack_centi >= 4200)) s.hot = 1;
-    s.console_ready = live && s.observed && s.mode >= 0 && s.cpu_power == s.mode;
+    if (s.pack_valid && s.pack_centi >= 4200) s.hot = 1;
+    s.console_ready = s.pack_valid && power_mode_confirmed(s);
     return s;
 }
 
-/* A pack poll takes place every 60s on battery or 8-10s on power. The
- * USB timer advances every 2s on external power. Wait for a new USB
- * tick after connecting or waking instead of trusting a previous plug. */
+/* The USB timer advances every 2s on external power. A gap, failed
+ * sample or counter reset requires observing a new tick. */
 static void power_freshness(PowerSample *s, ChargeClock *clock, double now) {
-    if (!s->observed) { *clock=(ChargeClock){0}; return; }
-    if (!clock->pack_known || clock->external!=s->external ||
-        clock->last_responses!=s->responses || now < clock->pack_progress) {
-        clock->pack_known=1;
-        clock->external=s->external;
-        clock->last_responses=s->responses;
-        clock->pack_progress=now;
-    } else if (now-clock->pack_progress > (s->external ? 25.0 : 80.0)) {
-        s->pack_valid=0;
-        s->console_ready=0;
-    }
-    if (!s->timer_present || !s->external) {
-        clock->known=clock->advanced=0;
+    if (!s->external || !s->tick) {
+        *clock=(ChargeClock){0};
         s->usb_valid=0;
         return;
     }
-    if (!clock->known || now < clock->last_progress || clock->last_tick > s->tick) {
+    if (!clock->known || now < clock->last_progress || now - clock->last_progress > 7.0 ||
+        clock->last_tick > s->tick) {
         clock->advanced=0;
         clock->last_tick = s->tick;
         clock->last_progress = now;
@@ -157,17 +170,21 @@ static void power_freshness(PowerSample *s, ChargeClock *clock, double now) {
         clock->last_tick=s->tick;
         clock->last_progress=now;
         clock->advanced=1;
-    } else if (now - clock->last_progress > 7.0) {
-        clock->advanced=0;
-        s->timer_present = 0;
     }
-    if (!clock->advanced) s->usb_valid=0;
+    s->usb_valid = clock->advanced;
 }
 
 static int can_switch(PowerSample s, int target) {
-    if (!s.console_ready || s.hot || !s.pack_valid || s.pack_centi <= 0 || s.mode == target) return 0;
+    if (!s.console_ready || !s.source_known || s.hot || !s.pack_valid || s.pack_centi <= 0 || s.mode == target) return 0;
     if (target == 1) return 1;
     return target == 0 && s.mode == 1 && s.pressure == 0 &&
-           (!s.external || (s.timer_present && s.usb_valid && s.usb_milli <= 55000));
+           (!s.external || (s.usb_valid && s.usb_milli <= 55000));
+}
+
+enum { PowerTimedOut = -1, PowerWaiting, PowerConfirmed };
+
+static int power_confirmation(PowerSample s, int target, double elapsed) {
+    if (elapsed < 0 || elapsed >= 12.0) return PowerTimedOut;
+    return power_mode_confirmed(s) && s.mode == target ? PowerConfirmed : PowerWaiting;
 }
 #endif

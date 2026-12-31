@@ -801,6 +801,15 @@ board_objects.append(board_dir / 'Wn8030Firmware.o')
 # The audio DSP's firmware file reader goes through the VFS: BSD flags.
 compile_c(KITS / 'AdspFirmware.c', board_dir / 'AdspFirmware.o', 'bsd/DEVELOPMENT/kern_exec.o.json')
 board_objects.append(board_dir / 'AdspFirmware.o')
+maintenance_commit = os.environ.get('SHENG_MAINTENANCE_COMMIT')
+if maintenance_commit:
+    require(MACOS and PAGE_SIZE == 16384 and os.environ.get('SHENG_RAM_GB') == '8',
+            'The maintenance stamp requires macOS 27.3 with 16K pages and 8 GB')
+    require(len(maintenance_commit) == 40 and all(c in '0123456789abcdef' for c in maintenance_commit),
+            'Expected a full sheng source commit')
+    compile_c(KITS / 'ShengMaintenanceId.c', board_dir / 'ShengMaintenanceId.o', 'bsd/DEVELOPMENT/kern_exec.o.json',
+              extra=(f'-DSHENG_MAINTENANCE_COMMIT="{maintenance_commit}"',))
+    board_objects.append(board_dir / 'ShengMaintenanceId.o')
 board_objects += [Path(line.split(' ', 1)[1]) for line in run(['python3', ROOT / 'scripts/build-ath12k-wifi.py', WIFI, board_dir / 'ath12k-wifi'],
                                                                     text=True).splitlines() if line.startswith('OBJ ')]
 board_objects += [Path(line.split(' ', 1)[1]) for line in run(['python3', ROOT / 'scripts/build-qca-bluetooth.py', BLUETOOTH,
@@ -1223,6 +1232,8 @@ sources = [ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp', ROOT / 'driv
            ROOT / 'drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp',
            ROOT / 'drivers/AppleKeyStoreState/NativeKeyStoreIdentityFile.h',
            ROOT / f'scripts/hid-device-{BUILD}.json', hid_probe]
+if maintenance_commit:
+    sources.append(KITS / 'ShengMaintenanceId.c')
 sources += [KITS / name for name in ('CpuFreqProbe.cpp', 'CpuFreqSnapshot.h', 'ThermalPolicy.h', 'ThermalProbe.h', 'ThermalProbe.cpp', 'ThermalLevel.h', 'ThermalLevel.cpp', 'GpuPowerProbe.cpp', 'GpuDcvsPolicy.h', 'GpuIfpc.h', 'GpuLlcc.h')]
 sources += [KITS / name for name in ('BluetoothProbe.cpp', 'BluetoothFirmware.h', 'BluetoothHciTrace.h', 'WcnPower.h')]
 sources += [KITS / name for name in ('AudioProbe.cpp', 'ShengAudioReach.c', 'ShengAudioReach.h', 'ShengGpr.c', 'ShengGpr.h',
@@ -1254,6 +1265,8 @@ for directory in ('include', 'kernel', 'src', 'shim'):
 sources += [KITS / name for name in ('SmmuBypass.h', 'AppsSmmuLock.h', 'UsbProbe.cpp', 'AppleARMBacklight.cpp',
             'ShengDisplayStandby.cpp', 'ShengDisplayStandby.h', 'ShengPanelPower.cpp', 'ShengPanelPower.h',
             'ShengPanelRate.cpp', 'ShengPanelRate.h',
+            'AdspProbe.cpp', 'ShengAdsp.h', 'QcomGlink.c', 'QcomGlink.h',
+            'WifiNet.cpp', 'WifiProbe.cpp', 'WifiScan.h', 'WifiScanPolicy.h', 'WifiScanResult.h', 'WifiLink.h',
             'ShengDscPps.h', 'ShengDpu9Backend.cpp', 'ShengDp.cpp', 'ShengDp.h', 'ShengDpCore.h', 'ShengQmpDpTables.h',
             'ShengBattery.cpp', 'ShengBattmgr.c', 'ShengBattmgr.h', 'ShengAdc5Gen3.h', 'ShengChargeThermal.h',
             'QcomQrtr.h', 'QcomQrtr.c', 'ShengQrtr.c', 'QcomQshPb.h', 'QcomQshAls.h', 'ShengAls.c',
@@ -1269,6 +1282,7 @@ sources += [KITS / name for name in ('KeyboardCover.cpp', 'KeyboardProbe.cpp', '
 if USE_UPSTREAM_QCOM_DEVAUTH:
     sources += [KITS / 'QcomDevAuth.cpp']
 sources += [KITS / name for name in ('WifiAwdl.cpp', 'WifiAwdl.h', 'WifiAwdlCore.h', 'WifiAwdlIoucRing.h', 'WifiLogExport.h')]
+sources += [ROOT / 'scripts/build-ath12k-wifi.py', WIFI / 'include/nw_p2p_awdl.h', WIFI / 'src/nw_mainline.c']
 if not MACOS:
     sources += [KITS / 'LegacyDisplaySupport27.c']
 if MACOS:

@@ -343,13 +343,16 @@ SYSCTL_PROC(_kern, OID_AUTO, unixnu_fp_calls, CTLTYPE_STRING | CTLFLAG_RD | CTLF
 // Read with `sysctl -n kern.unixnu_charger_diag`.
 extern volatile int32_t native_battery_stats[16] __attribute__((weak_import));
 extern volatile int32_t native_battery_raw[10] __attribute__((weak_import));
+extern int32_t sheng_battery_temp_age_ms(int32_t raw_centi) __attribute__((weak_import));
+extern int32_t sheng_battery_charge_inhibited(void) __attribute__((weak_import));
 extern volatile int32_t native_charger_stats[16] __attribute__((weak_import));
 extern volatile int32_t native_charger_auth_stats[32] __attribute__((weak_import));
 extern volatile int32_t native_charge_thermal_stats[16] __attribute__((weak_import));
 extern volatile uint32_t native_usb_stats[54] __attribute__((weak_import));
 static int unixnu_charger_diag SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
-  char text[1536];
+  // All eight rows must fit even with full-width signed/hex counters.
+  char text[1792];
   size_t at = 0;
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wformat-nonliteral"
@@ -363,10 +366,15 @@ static int unixnu_charger_diag SYSCTL_HANDLER_ARGS {
   }
   if (&native_battery_raw) {
     static const char f_raw[] BDE_DC =
-      "battery-raw: cap=%d g1=%d/%d g2=%d/%d temp=%d cur=%d valid=%x lastto=%d\n";
+      "battery-raw: cap=%d g1=%d/%d g2=%d/%d temp=%d cur=%d valid=%x lastto=%d temp_age_ms=%d inhibited=%d\n";
     const volatile int32_t *r = native_battery_raw;
+    // The response counter advances for unrelated properties and errors.
+    // Report age only for the raw temperature printed in this row.
+    const int32_t temp = r[5];
+    const int32_t age = sheng_battery_temp_age_ms ? sheng_battery_temp_age_ms(temp) : -1;
+    const int32_t inhibited = sheng_battery_charge_inhibited ? sheng_battery_charge_inhibited() : -1;
     int n = snprintf(text + at, sizeof text - at, f_raw,
-                     r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8]);
+                     r[0], r[1], r[2], r[3], r[4], temp, r[6], r[7], r[8], age, inhibited);
     if (n > 0) at += (size_t)n < sizeof text - at ? (size_t)n : sizeof text - at - 1;
   }
   if (&native_charger_stats) {

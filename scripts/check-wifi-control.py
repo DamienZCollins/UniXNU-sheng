@@ -8,7 +8,7 @@ root = Path(__file__).resolve().parents[1]
 source = (root / 'package/WifiProbe.cpp').read_text()
 callbacks = 'errno_t controlConnect(' + source.split('errno_t controlConnect(', 1)[1].split('int controlReadMbuf(', 1)[0]
 out = root / 'build/wifi-control'
-out.mkdir(exist_ok=True)
+out.mkdir(parents=True, exist_ok=True)
 (out / 'report.json').unlink(missing_ok=True)
 prefix = r'''
 #include <cassert>

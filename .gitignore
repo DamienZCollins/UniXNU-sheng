@@ -26,6 +26,14 @@ __pycache__/
 *.dmg
 *.im4p
 *.img
+*.img.partial
+*.img.sha256
+boot-8gb.json
+images-macos-*.zip
+installation-seed-*.zip
+sheng-8gb*.age
+*.agekey
+tools/sheng-power/dist/
 *.dbr
 *.macho
 *.o

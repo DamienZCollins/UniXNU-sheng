@@ -21,8 +21,12 @@ typedef struct {
  * the DSP's open). Returns null when out of slots or memory. Weak-imported by clients: the DSP code may be absent from a build. */
 ShengAdspChannel *sheng_adsp_channel(const char *name, uint32_t intent_size, uint32_t intent_count, int initiator,
                                      const ShengAdspClient *client, void *context);
-/* Queues one message (at most SHENG_ADSP_MAX_MESSAGE bytes): 0 queued, -1 queue full or too big, -2 bad arguments. */
+/* Queues one message: 0 queued, -1 full, oversized or PMIC reconnect pending, -2 bad arguments. */
 int sheng_adsp_send(ShengAdspChannel *channel, const void *data, uint32_t length);
+/* The PMIC client captures this token synchronously in its up callback. After
+ * discarding the previous session's work, resume returns 0 only for this OPEN. */
+uint32_t sheng_adsp_pmic_session(void);
+int sheng_adsp_pmic_resume(ShengAdspChannel *channel, uint32_t session);
 
 #ifdef __cplusplus
 }

@@ -5,20 +5,52 @@ on:
 
 permissions:
   contents: read
-  actions: read
 
 concurrency:
   group: sheng-8gb-source
   cancel-in-progress: false
 
 jobs:
-  build:
+  apps:
     if: github.repository == 'DamienZCollins/UniXNU-sheng' && github.ref == 'refs/heads/sheng-8g-v112-aks-defaults-20261231'
+    runs-on: macos-26
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Test and build the standalone apps without any installation inputs
+        run: |
+          python3 scripts/check-sheng-desk-host.py
+          python3 scripts/check-sheng-power-host.py
+          bash tools/sheng-desk/build.sh "$RUNNER_TEMP/apps"
+          bash tools/sheng-power/build.sh "$RUNNER_TEMP/apps"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sheng-apps
+          retention-days: 7
+          if-no-files-found: error
+          path: |
+            ${{ runner.temp }}/apps/Sheng-Desk.zip
+            ${{ runner.temp }}/apps/Sheng-Power.zip
+  build:
+    # With no configured recipient the independent app job can still run.
+    if: github.repository == 'DamienZCollins/UniXNU-sheng' && github.ref == 'refs/heads/sheng-8g-v112-aks-defaults-20261231' && vars.SHENG_BOOT_RECIPIENT != ''
     runs-on: macos-26-intel
     timeout-minutes: 180
     env:
       HOMEBREW_NO_AUTO_UPDATE: 1
+      SHENG_BOOT_RECIPIENT: ${{ vars.SHENG_BOOT_RECIPIENT }}
     steps:
+      - name: Check the age recipient before requesting any private input
+        shell: bash
+        run: |
+          [[ "$SHENG_BOOT_RECIPIENT" =~ ^age1[a-z0-9]{58}$ ]] || {
+            echo 'Set SHENG_BOOT_RECIPIENT to a single age public key.' >&2
+            exit 1
+          }
+          command -v age >/dev/null || brew install --force-bottle age
+          age -r "$SHENG_BOOT_RECIPIENT" -o "$RUNNER_TEMP/recipient-check.age" </dev/null
       - uses: actions/checkout@v4
         with:
           path: device
@@ -42,9 +74,12 @@ jobs:
                   raise SystemExit(f'Invalid {name} pin')
               print(f'{name}={sha}')
           PY
+      - name: Exercise the verifier with synthetic inputs
+        run: |
+          python3 device/scripts/check-maintenance-boot.py
+          python3 device/scripts/check-maintenance-slots.py
       - name: Verify the existing installation seed before building
         env:
-          GH_TOKEN: ${{ github.token }}
           SHENG_SEED_URL: ${{ secrets.SHENG_SEED_URL }}
         run: |
           python3 device/scripts/maintenance-boot.py restore "$RUNNER_TEMP/data.dbr"
@@ -70,7 +105,7 @@ jobs:
           persist-credentials: false
       - name: Select Xcode 26
         run: |
-          app=$(ls -d /Applications/Xcode_26.*.app | sort -V | tail -1)
+          app=$(printf '%s\n' /Applications/Xcode_26.*.app | sort -V | tail -1)
           if [ -d /Applications/Xcode_26.6.app ]; then app=/Applications/Xcode_26.6.app; fi
           export DEVELOPER_DIR="$app/Contents/Developer"
           test -d "$DEVELOPER_DIR"
@@ -88,30 +123,34 @@ jobs:
           python3 scripts/check-charge-thermal-host.py
           python3 scripts/check-thermal-level-host.py
           python3 scripts/check-power-policy-host.py
-          python3 scripts/check-sheng-power-host.py
-          python3 scripts/check-sheng-desk-host.py
           python3 scripts/check-maintenance-sample.py
           python3 scripts/check-sheng-frame-timing.py
+          python3 scripts/check-wifi-association.py
+          python3 scripts/check-wifi-worker-host.py
+          python3 scripts/check-pmic-queue-host.py
+          python3 scripts/check-panel-rate-host.py
+          python3 scripts/check-sheng-dp-host.py
+          python3 scripts/check-maintenance-diag.py
           python3 scripts/check-charger-auth-host.py
           python3 scripts/check-sheng-sleep-callbacks-host.py
           python3 scripts/check-audio-enhancement-host.py
           python3 scripts/check-audio-client-host.py
           python3 scripts/check-audio-command-host.py
-      - name: Build and self-test the standalone apps outside the boot payload
-        working-directory: device
-        run: |
-          bash tools/sheng-power/build.sh "$RUNNER_TEMP/sheng-power"
-          bash tools/sheng-desk/build.sh "$RUNNER_TEMP/sheng-desk"
       - name: Build and verify sheng macOS 27.3 16K 8 GiB
         env:
           GITHUB_TOKEN: ${{ github.token }}
-        run: bash device/scripts/build-maintenance.sh "$RUNNER_TEMP/data.dbr" "$GITHUB_WORKSPACE/verified"
+        run: bash device/scripts/build-maintenance.sh "$RUNNER_TEMP/data.dbr" "$RUNNER_TEMP/verified"
+      - name: Encrypt the verified boot, build record and checksum for the owner
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/verified"
+          tar -cf - boot-8gb.img boot-8gb.img.sha256 boot-8gb.json |
+            age -r "$SHENG_BOOT_RECIPIENT" -o "$RUNNER_TEMP/sheng-8gb.tar.age"
       - uses: actions/upload-artifact@v4
         with:
-          name: sheng-8gb-boot
-          retention-days: 14
+          name: sheng-8gb-encrypted
+          retention-days: 1
           compression-level: 0
           if-no-files-found: error
-          path: |
-            verified/boot-8gb.img
-            verified/boot-8gb.img.sha256
+          path: ${{ runner.temp }}/sheng-8gb.tar.age

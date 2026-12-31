@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Host tests of the battery manager codec, refresh cycle, AC sync/debounce, health metadata and charge limit."""
+"""Battery manager codec and ShengBattery work loop with simulated IOKit events."""
+import re
 import subprocess
 import sys
 import tempfile
@@ -49,8 +50,25 @@ if 'put32(out + 16, SHENG_BATTMGR_SMART_CHG)' not in battmgr_src:
 
 with tempfile.TemporaryDirectory() as tmp:
     exe = Path(tmp) / 'battmgr-host'
-    subprocess.run(['cc', '-std=c11', '-Wall', '-Wextra', '-Werror', '-O1', '-g', '-fsanitize=address,undefined',
+    flags = ['-Wall', '-Wextra', '-Werror', '-O1', '-g', '-fsanitize=address,undefined', '-fno-sanitize-recover=all']
+    if sys.platform != 'darwin':
+        flags.append('-Dweak_import=weak')
+    subprocess.run(['cc', '-std=c11', *flags,
                     str(PACKAGE / 'tests/battmgr_host.c'), str(PACKAGE / 'ShengBattmgr.c'), '-o', str(exe)], check=True)
-    out = subprocess.run([str(exe)], check=True, capture_output=True, text=True).stdout.strip()
+    out = subprocess.run([str(exe)], check=True, stdout=subprocess.PIPE, text=True).stdout.strip()
+    # Compile the actual driver against the test's IOKit stand-ins.
+    for name in re.findall(r'^#include <((?:IOKit|libkern|pexpert|sys)/[\w+./]+)>', battery_src, re.M):
+        header = Path(tmp) / name
+        header.parent.mkdir(parents=True, exist_ok=True)
+        header.touch()
+    objects = []
+    for stem in ('ShengBattmgr', 'ShengChargeAuth'):
+        obj = Path(tmp) / (stem + '.o')
+        subprocess.run(['cc', '-std=c11', *flags, '-c', str(PACKAGE / (stem + '.c')), '-o', str(obj)], check=True)
+        objects.append(str(obj))
+    service = Path(tmp) / 'battery-service'
+    subprocess.run(['c++', '-std=c++17', *flags, '-I', tmp,
+                    str(PACKAGE / 'tests/battery_service_host.cpp'), *objects, '-o', str(service)], check=True)
+    subprocess.run([str(service)], check=True)
 print(f'{out} (+ {len(REQUIRED_BATTERY_TOKENS)} ShengBattery.cpp contract checks)')
 sys.exit(0 if out.startswith('PASS') else 1)

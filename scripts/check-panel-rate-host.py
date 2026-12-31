@@ -39,6 +39,58 @@ if 'vsync != 60' not in probe:
 if '->flips' in rate or 'sheng_panel_rate_flip_lock' in rate:
     fail('do not add another lock to the compositor')
 
+# Run the production probe with an allocator and thread launcher that can fail.
+startup = r'''
+#include <cassert>
+#include <cstdlib>
+#include <cstring>
+#include <cstdint>
+using IOLock = int;
+using thread_t = int *;
+struct PanelRate { IOLock *lock; uint32_t want; struct { uint32_t want_hz; } shown; };
+static PanelRate *volatile gRate;
+static unsigned panel, vsync, failure, allocations, launches;
+static int lock, threadHandle;
+#define IOLog(...) ((void)0)
+static int PE_parse_boot_argn(const char *key, unsigned *out, size_t) {
+    *out = strcmp(key, "vsync") ? panel : vsync;
+    return *out != 0;
+}
+static void *IOMallocZero(size_t sz) { if (failure == 1) return nullptr; ++allocations; return calloc(1, sz); }
+static void IOFree(void *g, size_t) { assert(allocations); --allocations; free(g); }
+static IOLock *IOLockAlloc() { if (failure == 2) return nullptr; ++allocations; return &lock; }
+static void IOLockFree(IOLock *l) { assert(l == &lock && allocations); --allocations; }
+static void rateThread() {}
+enum { KERN_SUCCESS = 0 };
+static int kernel_thread_start(void(*)(), PanelRate *g, thread_t *thread) {
+    assert(!gRate && g->lock && g->want == panel); ++launches;
+    *thread = &threadHandle;
+    return failure == 3 ? 1 : KERN_SUCCESS;
+}
+static void thread_deallocate(thread_t t) { assert(t == &threadHandle); }
+''' + probe + r'''
+}
+int main() {
+    sheng_panel_rate_probe();
+    vsync = 120; panel = 60; sheng_panel_rate_probe();
+    assert(!allocations && !launches && !gRate);
+    vsync = 60;
+    for (failure = 1; failure <= 3; ++failure) {
+        sheng_panel_rate_probe();
+        assert(!allocations && !gRate);
+    }
+    failure = 0;
+    sheng_panel_rate_probe(); sheng_panel_rate_probe();
+    assert(gRate && gRate->shown.want_hz == 60 && launches == 2 && allocations == 2);
+    IOLockFree(gRate->lock); IOFree(gRate, sizeof(PanelRate)); gRate = nullptr;
+}
+'''
+with tempfile.TemporaryDirectory() as tmp:
+    exe = Path(tmp) / 'startup'
+    subprocess.run(['c++', '-x', 'c++', '-std=c++17', '-Wall', '-Wextra', '-Werror',
+                    '-O1', '-fsanitize=address,undefined', '-', '-o', str(exe)], text=True, input=startup, check=True)
+    subprocess.run([str(exe)], check=True)
+
 standby = (PACKAGE / 'ShengDisplayStandby.cpp').read_text()
 live = body(standby, 'extern "C" int sheng_display_live_enter(')
 for marker in ('SHENG_DISP_STATE_AWAKE', '!st->clocksGated', '!st->inSystemSleep', 'sheng_system_sleeping', 'sheng_disp_mmio_clocks_ready',

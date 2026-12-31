@@ -2,6 +2,9 @@
 
 [中文](README.zh-CN.md)
 
+> This branch maintains an existing 8 GB macOS installation. Use the [maintenance guide](FORK.md) and the [validation plan](reports/8gb-development-order.md).
+> The general setup and device status below describe upstream. Skip the first-install, Data initialization and flashing steps on an installed tablet.
+
 Part of [UniXNU](https://github.com/UniXNU/UniXNU). Xiaomi Pad 6S Pro 12.4 (`sheng`, SM8550), based on [UniXNU-sm8550-common](https://github.com/UniXNU/UniXNU-sm8550-common).
 
 Target: **macOS 27.3 (`26C5035r`)** (16K CPU / 4K GPU hybrid, `NativeMetal`).
@@ -29,7 +32,7 @@ iPadOS (`27` / `26` / `17`) is unmaintained and untested recently.
 | Ambient Light | ✅ Working | QMI/SNS ALS auto-brightness |
 | Touch ID | ✅ Working | Native Touch ID (FPC1020 + `NativeTouchID` / `sheng-biometricd`, auto TA extraction) |
 | Buttons & LED | ✅ Working | Power/volume keys, status LED |
-| Camera | ✅ Working | Virtual UVC 1.1 (`QcomCamera` via `cam=1`) |
+| Camera | ✅ Working | Virtual UVC 1.1. The 27.3 build probes physical sensors by default. `cam=0` disables the probe. |
 | Apple Services | ✅ Working | Apple ID / iCloud, Mac App Store, AirPlay, Apple Music |
 
 ### Checking internal display layers

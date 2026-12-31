@@ -18,6 +18,7 @@ section = source.split('// The previous run\'s log (kern.unixnu_prev_log', 1)[1]
 section = '// The previous run\'s log (kern.unixnu_prev_log' + section
 header_struct = re.search(r'struct boot_log_header \{.*?\n\};', source, re.S).group(0)
 harness = r'''
+#define _POSIX_C_SOURCE 200112L
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -72,6 +73,7 @@ int main(int argc, char **argv) {
   assert(!copy(&bytes));
   fail_at = -1;
   assert(live == 0);
+  free(medium);
   return 0;
 }
 '''

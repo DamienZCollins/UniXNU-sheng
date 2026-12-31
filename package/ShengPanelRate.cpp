@@ -94,7 +94,8 @@ void wake(PanelRate *g) {if (g->asleep) IOLockWakeup(g->lock, g, true);}
 
 extern "C" void sheng_panel_rate_probe(void) {
     unsigned hz = 0, vsync = 0;
-    if (gRate || !PE_parse_boot_argn("panel-hz", &hz, sizeof hz) || (hz != 60 && hz != 120)) return;
+    if (__atomic_load_n(&gRate, __ATOMIC_ACQUIRE) || !PE_parse_boot_argn("panel-hz", &hz, sizeof hz) ||
+        (hz != 60 && hz != 120)) return;
     if (!PE_parse_boot_argn("vsync", &vsync, sizeof vsync) || vsync != 60) {
         IOLog("[panel rate] off: panel-hz needs vsync=60 (vsync=%u)\n", vsync);
         return;
@@ -108,8 +109,15 @@ extern "C" void sheng_panel_rate_probe(void) {
         IOFree(g, sizeof(PanelRate));
         return;
     }
+    // The single standby probe owns startup. No sysctl user may see a
+    // writable panel controller until a worker exists to handle requests.
+    if (kernel_thread_start(rateThread, g, &thread) != KERN_SUCCESS) {
+        IOLockFree(g->lock);
+        IOFree(g, sizeof(PanelRate));
+        return;
+    }
     __atomic_store_n(&gRate, g, __ATOMIC_RELEASE);
-    if (kernel_thread_start(rateThread, g, &thread) == KERN_SUCCESS) thread_deallocate(thread);
+    thread_deallocate(thread);
 }
 
 // After a wake, a standby exit, or an external display coming or going: confirm the rate, and put it back if the registers were lost.

@@ -211,6 +211,14 @@ void sheng_battmgr_refresh(ShengBattmgr *b, int slow)
     skip_to_wanted(b);
 }
 
+/* If a withheld success was the only reply, reasserting that same target
+ * resolves the wait. A different target still needs the late-reply guard. */
+static void begin_thermal_write(ShengBattmgrTimeouts *late, uint32_t target)
+{
+    if (late->withheld && late->count && late->target[late->count - 1u] == target) --late->count;
+    late->withheld = 0;
+}
+
 uint32_t sheng_battmgr_next(ShengBattmgr *b, uint8_t out[SHENG_BATTMGR_REQUEST_BYTES])
 {
     if (sheng_battmgr_busy(b)) return 0;
@@ -238,22 +246,24 @@ uint32_t sheng_battmgr_next(ShengBattmgr *b, uint8_t out[SHENG_BATTMGR_REQUEST_B
         b->suspend_tries++;
         return SHENG_BATTMGR_REQUEST_BYTES;
     }
-    if (b->thermal_wanted >= 0 && b->thermal_wanted != b->thermal_acked && b->thermal_tries < 3) {
+    if (b->thermal_wanted >= 0 && b->thermal_wanted != b->thermal_acked && b->thermal_tries < SHENG_BATTMGR_THERMAL_MAX_TRIES) {
         header(out, SHENG_BATTMGR_OP_BATTERY_SET);
         put32(out + 12, 0);
         put32(out + 16, SHENG_BATTMGR_PROP_THERMAL_LEVEL);
         put32(out + 20, (uint32_t)b->thermal_wanted);
         b->thermal_in_flight = b->thermal_wanted;
+        begin_thermal_write(&b->late_thermal, (uint32_t)b->thermal_in_flight);
         b->thermal_acked = -1;
         b->thermal_tries++;
         return SHENG_BATTMGR_REQUEST_BYTES;
     }
-    if (b->fcc_wanted != 0u && b->fcc_wanted != b->fcc_acked && b->fcc_tries < 3) {
+    if (b->fcc_wanted != 0u && b->fcc_wanted != b->fcc_acked && b->fcc_tries < SHENG_BATTMGR_THERMAL_MAX_TRIES) {
         header(out, SHENG_BATTMGR_OP_BATTERY_SET);
         put32(out + 12, 0);
         put32(out + 16, SHENG_BATTMGR_PROP_CHARGE_CURRENT);
         put32(out + 20, b->fcc_wanted);
         b->fcc_in_flight = b->fcc_wanted;
+        begin_thermal_write(&b->late_fcc, b->fcc_in_flight);
         b->fcc_acked = 0u;
         b->fcc_tries++;
         return SHENG_BATTMGR_REQUEST_BYTES;
@@ -444,6 +454,35 @@ static int finish(ShengBattmgr *b)
     return 1;
 }
 
+static void forget_timeout(ShengBattmgrTimeouts *late, unsigned index)
+{
+    --late->count;
+    for (unsigned i = index; i < late->count; ++i) late->target[i] = late->target[i + 1u];
+}
+
+static void remember_timeout(ShengBattmgrTimeouts *late, uint32_t target)
+{
+    if (late->count == SHENG_BATTMGR_THERMAL_MAX_TRIES) forget_timeout(late, 0);
+    late->target[late->count++] = target;
+}
+
+/* sheng-u-oss qti_battery_charger.c checks SET status without requiring a value
+ * echo. Discount a success for the oldest outstanding different target without
+ * cancelling the current deadline or suppressing errors. The wire format cannot
+ * distinguish arbitrary reordered replies beyond this bounded retry window. */
+static int ambiguous_success(ShengBattmgrTimeouts *late, uint32_t target, int32_t result)
+{
+    late->withheld = 0;
+    if (result) return 0;
+    for (unsigned i = 0; i < late->count; ++i) {
+        if (late->target[i] == target) continue;
+        forget_timeout(late, i);
+        late->withheld = 1;
+        return 1;
+    }
+    return 0;
+}
+
 void sheng_battmgr_timeout(ShengBattmgr *b)
 {
     if (b->keyboard_in_flight >= 0) {b->keyboard_in_flight = -1; b->keyboard_result = -60; b->timeouts++; return;}
@@ -465,8 +504,14 @@ void sheng_battmgr_timeout(ShengBattmgr *b)
         }
         return;
     }
-    if (b->thermal_in_flight >= 0) {b->thermal_in_flight = -1; b->thermal_result = -60; b->timeouts++; return;}
-    if (b->fcc_in_flight != 0u) {b->fcc_in_flight = 0u; b->fcc_result = -60; b->timeouts++; return;}
+    if (b->thermal_in_flight >= 0) {
+        remember_timeout(&b->late_thermal, (uint32_t)b->thermal_in_flight);
+        b->thermal_in_flight = -1; b->thermal_result = -60; b->timeouts++; return;
+    }
+    if (b->fcc_in_flight != 0u) {
+        remember_timeout(&b->late_fcc, b->fcc_in_flight);
+        b->fcc_in_flight = 0u; b->fcc_result = -60; b->timeouts++; return;
+    }
     if (b->limit_in_flight) {b->limit_in_flight = 0; b->limit_result = -60; b->timeouts++; return;}
     if (b->cursor == NO_CYCLE || !b->in_flight) return;
     b->timeouts++;
@@ -548,9 +593,12 @@ int sheng_battmgr_receive(ShengBattmgr *b, const uint8_t *data, uint32_t length)
     if (opcode == SHENG_BATTMGR_OP_BATTERY_SET) {
         if (length < 24) {b->ignored++; return BmIgnored;}
         const uint32_t prop = le32(data + 12);
+        const int32_t result = (int32_t)le32(data + 20);
         if (prop == SHENG_BATTMGR_PROP_THERMAL_LEVEL) {
-            if (b->thermal_in_flight < 0) {b->ignored++; return BmIgnored;}
-            b->thermal_result = (int32_t)le32(data + 20);
+            if (b->thermal_in_flight < 0 || ambiguous_success(&b->late_thermal, (uint32_t)b->thermal_in_flight, result)) {
+                b->ignored++; return BmIgnored;
+            }
+            b->thermal_result = result;
             if (!b->thermal_result) {
                 b->thermal_acked = b->thermal_in_flight;
                 b->thermal_sets++;
@@ -561,8 +609,10 @@ int sheng_battmgr_receive(ShengBattmgr *b, const uint8_t *data, uint32_t length)
             return BmAnswer;
         }
         if (prop == SHENG_BATTMGR_PROP_CHARGE_CURRENT) {
-            if (b->fcc_in_flight == 0u) {b->ignored++; return BmIgnored;}
-            b->fcc_result = (int32_t)le32(data + 20);
+            if (b->fcc_in_flight == 0u || ambiguous_success(&b->late_fcc, b->fcc_in_flight, result)) {
+                b->ignored++; return BmIgnored;
+            }
+            b->fcc_result = result;
             if (!b->fcc_result) {
                 b->fcc_acked = b->fcc_in_flight;
                 b->fcc_sets++;

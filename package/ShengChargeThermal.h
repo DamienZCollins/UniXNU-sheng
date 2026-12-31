@@ -79,6 +79,7 @@ typedef struct {
     uint8_t board_valid;   /* 1 when quiet/cpu/wifi/charger0 are all valid */
     uint8_t usb_valid;     /* 1 when usb_mc is valid */
     uint8_t external;      /* 1 when external power is connected */
+    uint8_t hold_limits;   /* unconfirmed power state: allow only tighter limits */
     uint8_t panel_off;     /* 1 when display panel is off */
     uint32_t gpu_busy_pm;  /* 0..1000 GPU busy per-mille */
     uint32_t dt_ms;        /* elapsed ms since previous step */
@@ -346,7 +347,7 @@ static inline void sheng_ct_step(ShengChargeThermal *st, const ShengCtInput *in,
         out->fcc_ua = st->applied_fcc_ua;
         return;
     }
-    if (usb_sample && in->usb_mc <= 55000) st->usb_hot = 0u;
+    if (!in->hold_limits && usb_sample && in->usb_mc <= 55000) st->usb_hot = 0u;
     if (st->has_virtual) {
         int32_t diff = raw_virtual - st->virtual_mc;
         if (diff < 0) diff = -diff;
@@ -433,7 +434,8 @@ static inline void sheng_ct_step(ShengChargeThermal *st, const ShengCtInput *in,
     }
 
     /* 3. Pack JEITA safety backstop (raw battery_mc) + USB connector NTC safety backstop. */
-    st->jeita_tier = sheng_ct_update_jeita(st->jeita_tier, in->battery_mc);
+    const uint8_t tier = sheng_ct_update_jeita(st->jeita_tier, in->battery_mc);
+    if (!in->hold_limits || tier > st->jeita_tier) st->jeita_tier = tier;
 
     uint32_t eff_fcc = st->sic_fcc_ua;
     if (st->jeita_tier >= 3u) {
@@ -449,6 +451,10 @@ static inline void sheng_ct_step(ShengChargeThermal *st, const ShengCtInput *in,
     if (st->usb_hot && eff_fcc > SHENG_CT_USB_HOT_FCC_UA)
         eff_fcc = SHENG_CT_USB_HOT_FCC_UA;
 
+    if (in->hold_limits) {
+        if (level < st->applied_level) level = st->applied_level;
+        if (eff_fcc > st->applied_fcc_ua) eff_fcc = st->applied_fcc_ua;
+    }
     if (level > max_lvl) level = max_lvl;
     if (eff_fcc < SHENG_CT_FCC_MIN_UA) eff_fcc = SHENG_CT_FCC_MIN_UA;
     if (eff_fcc > SHENG_CT_FCC_DEFAULT_UA) eff_fcc = SHENG_CT_FCC_DEFAULT_UA;

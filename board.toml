@@ -312,7 +312,7 @@ ramdisk_max_bytes = 199229440
 # thermal-level, board-clock, acm_fastsim, vmm-hide) are built-in arguments of package/BootWatchdogPolicy.c so this
 # command line stays under the 1000-byte limit; name=0 here overrides any built-in switch.
 # vm_compression_limit=163840 caps the in-core compressor pool at 2.5 GiB on 16 KiB CPU pages (163840 * 16 KiB).
-# aks-sls=3 enables AppleKeyStoreState soft screen-lock and selector 43 handling on both iPadOS 27 and macOS 27.3.
+# aks-sls=3 sets the reported lock state. On macOS, aks-screen-lock defaults on and aks-refkey (selector 43) defaults off.
 # aks-data-identity=1 loads /private/var/.unixnu-aks-identity-v1 read-only when present (preserving existing unique-chip-id keychains on upgrades without silent AKS identity rotation); fresh installs override with aks-data-identity=2.
 # aks-keybag=1 enables the dual-slot pure-integer software keybag (/private/var/.unixnu-aks-keybag-v1) on macOS 27.3.
 # dpu-vblank=1 enables hardware DPU INTF_1 VBlank IRQ (GIC SPI 83) for direct scanout pacing on macOS 27.3.

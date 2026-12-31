@@ -88,7 +88,8 @@ volatile uint32_t native_wifi_aspm[6];}
 
 extern kmod_info_t g_kernel_kmod_info;
 extern "C" void native_wifi_net_static_init(void) __asm__("__GLOBAL__sub_I_WifiNet.cpp");
-extern "C" void sheng_wifi_net_start(const uint8_t mac[6]);
+extern "C" bool sheng_wifi_net_start(const uint8_t mac[6]);
+extern "C" void sheng_wifi_drain_step(void);
 extern "C" void sheng_wifi_awdl_start(const uint8_t mac[6]) __attribute__((weak_import));
 #include "ShengPowerBus.h"
 namespace {
@@ -1086,19 +1087,26 @@ extern "C" void native_wifi_logf(int level, const char *fmt, ...) {
     char line[160]; va_list ap; va_start(ap, fmt); vsnprintf(line, sizeof line, fmt, ap); va_end(ap);
     pLog(level, line);
 }
-void netStart() {
+// A step includes the station's synchronous callbacks. Publish the start
+// time only after they have returned, never while scan_done is in transit.
+uint64_t lastCompletedStepNs;
+extern "C" uint64_t sheng_wifi_completed_step_ns(void) {
+    return __atomic_load_n(&lastCompletedStepNs, __ATOMIC_ACQUIRE);
+}
+bool netStart() {
     struct nw_wifi_status status; nw_wifi_status_get(&status);
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
     // macOS: WifiNet.cpp defines no classes there (en0 is ShengEthernet of the original IONetworkingFamily).
-    sheng_wifi_net_start(status.mac);
+    if (!sheng_wifi_net_start(status.mac)) return false;
     if (sheng_wifi_awdl_start) sheng_wifi_awdl_start(status.mac);
+    return true;
 #else
     void *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
-    if (!handle) {native_wifi_logf(3, "wifi: network classes: no module handle"); return;}
+    if (!handle) {native_wifi_logf(3, "wifi: network classes: no module handle"); return false;}
     native_wifi_net_static_init();
     const OSReturn r = OSMetaClass::postModLoad(handle);
-    if (r) {native_wifi_logf(3, "wifi: network classes not registered: %d", (int)r); return;}
-    sheng_wifi_net_start(status.mac);
+    if (r) {native_wifi_logf(3, "wifi: network classes not registered: %d", (int)r); return false;}
+    return sheng_wifi_net_start(status.mac);
 #endif
 }
 
@@ -1279,7 +1287,14 @@ void wifiStack(volatile uint32_t *m, uint64_t barBytes) {
     if (control) native_wifi_logf(3, "wifi: control endpoint registration failed: %d", control);
     const int r = nw_wifi_start(&plat, &board);
     st[0] = r ? (uint32_t)(0x80000000u | (uint32_t)(-r & 0xffff)) : 21;
-    bool netDone = false;
+    // Only macOS uses an external controller that may appear late. Other
+    // targets register their own IOKit classes once and must not repeat it.
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    unsigned netAttempts = 31;
+#else
+    unsigned netAttempts = 1;
+#endif
+    uint64_t nextAttachNs = 0;
     // The loop runs on interrupts once the MSI line is attached: it sleeps until the endpoint signals, a frame is queued to send or the
     // module's next timer may be due (10 ms), and goes round again at once while frames move. Without the line it falls back to polling
     // every millisecond.
@@ -1314,10 +1329,16 @@ void wifiStack(volatile uint32_t *m, uint64_t barBytes) {
     for (uint64_t n = 0;; ++n) {
         const uint64_t began = pNowNs();
         const int busy = nw_wifi_step();
+        sheng_wifi_drain_step();
+        __atomic_store_n(&lastCompletedStepNs, began, __ATOMIC_RELEASE);
         const uint64_t stepNs = pNowNs() - began;
         activeNs += stepNs; rounds++;
         if (stepNs > longestStep) longestStep = stepNs;
-        if (!netDone && nw_wifi_stats.stage >= 4) {netDone = true; netStart();}
+        if (netAttempts && nw_wifi_stats.stage >= 4 && began >= nextAttachNs) {
+            if (netStart()) netAttempts = 0;
+            else if (--netAttempts) nextAttachNs = began + 1000000000ull;
+            else native_wifi_logf(3, "wifi: network attachment failed");
+        }
         if (!busy) {
             if (gMsiAttached) {const unsigned wait = nw_wifi_wait_ms(1000); if (wait) msiWait(wait);}
             else IOSleep(1);

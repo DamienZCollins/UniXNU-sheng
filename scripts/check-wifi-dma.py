@@ -18,7 +18,7 @@ else:
     blocks = (int(m_mib[1]) + 1) // 2
 production = 'constexpr unsigned kArenaBlocks' + source.split('constexpr unsigned kArenaBlocks', 1)[1].split('uint64_t pNowNs()', 1)[0]
 out = root / 'build/wifi-dma'
-out.mkdir(exist_ok=True)
+out.mkdir(parents=True, exist_ok=True)
 (out / 'report.json').unlink(missing_ok=True)
 prefix = r'''
 #include <cassert>

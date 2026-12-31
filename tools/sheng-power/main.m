@@ -7,9 +7,9 @@
 #include "power.h"
 
 static void readText(const char *key, char *buf, size_t cap) {
-    size_t n = cap-1;
-    if (sysctlbyname(key,buf,&n,NULL,0) || n >= cap) n = 0;
-    buf[n] = 0;
+    size_t n = cap;
+    if (sysctlbyname(key,buf,&n,NULL,0) || !power_text_valid(buf,n,cap))
+        buf[0] = 0;
 }
 
 static PowerSample sample(void) {
@@ -71,7 +71,7 @@ static NSString *reaction(int t) {
     ChargeClock clock;
     BOOL changing;
     int awaiting;
-    double until;
+    double requestedAt;
 }
 @property(strong) NSWindow *window;
 @property(strong) NSTextField *mode, *pack, *usb, *cpu, *summary, *caution, *notice;
@@ -111,15 +111,20 @@ static NSString *reaction(int t) {
     self.timer=[NSTimer scheduledTimerWithTimeInterval:4 target:self selector:@selector(refresh:) userInfo:nil repeats:YES];
     self.timer.tolerance=0.7;
     [NSWorkspace.sharedWorkspace.notificationCenter addObserver:self
-        selector:@selector(resetAfterWake:) name:NSWorkspaceDidWakeNotification object:nil];
+        selector:@selector(resetReadings:) name:NSWorkspaceDidWakeNotification object:nil];
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(resetReadings:)
+        name:NSWindowDidDeminiaturizeNotification object:self.window];
     [self.window center];
     [self.window makeKeyAndOrderFront:nil];
     [NSApp activateIgnoringOtherApps:YES];
 }
 
-- (void)resetAfterWake:(NSNotification *)unused {
-    (void)unused;
+- (void)resetReadings:(NSNotification *)notification {
     clock=(ChargeClock){0};
+    if (awaiting>=0 && [notification.name isEqualToString:NSWorkspaceDidWakeNotification]) {
+        awaiting=-1;
+        self.notice.stringValue=@"睡眠中断了核对。请查看唤醒后的模式读数。";
+    }
     [self refresh:nil];
 }
 
@@ -131,17 +136,23 @@ static NSString *reaction(int t) {
 - (void)refresh:(NSTimer *)unused {
     if (unused && self.window.isMiniaturized) return;
     PowerSample s=[self reading];
-    self.mode.stringValue=modeTitle(s.mode);
-    self.mode.textColor=s.mode==1 ? NSColor.systemGreenColor : NSColor.labelColor;
+    BOOL confirmed=power_mode_confirmed(s);
+    self.mode.stringValue=s.mode<0 || confirmed ? modeTitle(s.mode) :
+        [NSString stringWithFormat:@"%@ · 未确认",modeTitle(s.mode)];
+    self.mode.textColor=confirmed && s.mode==1 ? NSColor.systemGreenColor : NSColor.labelColor;
     self.pack.stringValue=s.pack_valid ? [NSString stringWithFormat:@"%.1f °C",s.pack_centi/100.0] : @"—";
     self.usb.stringValue=s.usb_valid ? [NSString stringWithFormat:@"%.1f °C",s.usb_milli/1000.0] : @"—";
     self.cpu.stringValue=s.cpu_busy_pm>=0 ? [NSString stringWithFormat:@"%.0f %%",s.cpu_busy_pm/10.0] : @"—";
-    NSString *input=!s.observed ? @"供电未知" : s.charging ? @"正在充电" : s.external ? @"外接电源" : @"电池供电";
+    NSString *input=!s.source_known ? @"供电未知" : s.charging ? @"正在充电" : s.external ? @"外接电源" : @"电池供电";
     self.summary.stringValue=[NSString stringWithFormat:@"%@    ·    系统热压力    %@",input,reaction(s.pressure)];
     self.caution.textColor=s.hot ? NSColor.systemRedColor : NSColor.secondaryLabelColor;
     if (s.hot)
         self.caution.stringValue=@"检测到升温或保护标志。请停止使用，安全时拔掉充电线、关机降温。";
-    else if (!s.console_ready || !s.pack_valid)
+    else if (s.observed && !s.pack_age_supported)
+        self.caution.stringValue=@"无法核对电池温度的采样时间。旧版内核或数据异常时仅显示读数，不能切换模式。";
+    else if (s.pack_stale)
+        self.caution.stringValue=@"电池温度读数已过期。等待驱动重新采样后再切换模式。";
+    else if (!s.console_ready)
         self.caution.stringValue=@"等待有效的 sheng 电池和调频数据。缺失数据以横线显示，暂不切换模式。";
     else if (s.pack_centi <= 0)
         self.caution.stringValue=@"电池温度读数偏低，暂不切换模式。";
@@ -149,12 +160,15 @@ static NSString *reaction(int t) {
         self.caution.stringValue=@"接口温度暂无有效读数。低功耗只降低设备负载，不能替代充电保护。";
     else
         self.caution.stringValue=@"低功耗会降低处理器与图形负载上限，让背光稍暗。打开应用可能变慢，充电协议和电流设置保持原样。";
-    if (awaiting>=0 && s.console_ready && s.mode==awaiting) {
-        self.notice.stringValue=[NSString stringWithFormat:@"已确认调频器使用%@模式。关闭窗口不会切换模式。",modeTitle(awaiting)];
-        awaiting=-1;
-    } else if (awaiting>=0 && NSProcessInfo.processInfo.systemUptime>=until) {
-        awaiting=-1;
-        self.notice.stringValue=@"尚未确认调频器响应。请查看当前读数，勿反复点击。";
+    if (awaiting>=0) {
+        int status=power_confirmation(s,awaiting,NSProcessInfo.processInfo.systemUptime-requestedAt);
+        if (status==PowerConfirmed) {
+            self.notice.stringValue=[NSString stringWithFormat:@"上次请求已确认，调频器读回%@模式。关闭窗口不会切换模式。",modeTitle(awaiting)];
+            awaiting=-1;
+        } else if (status==PowerTimedOut) {
+            awaiting=-1;
+            self.notice.stringValue=@"未能在 12 秒内确认调频器响应。请查看当前读数，勿反复点击。";
+        }
     }
     self.low.enabled=!changing && awaiting<0 && can_switch(s,1);
     self.normal.enabled=!changing && awaiting<0 && can_switch(s,0);
@@ -186,7 +200,7 @@ static NSString *reaction(int t) {
         NSDictionary *error=nil;
         if ([op executeAndReturnError:&error]) {
             awaiting=target;
-            until=NSProcessInfo.processInfo.systemUptime+12;
+            requestedAt=NSProcessInfo.processInfo.systemUptime;
             self.notice.stringValue=@"正在核对模式和调频器的实际读数…";
         } else {
             self.notice.stringValue=@"授权已取消或写入失败。请以面板上的模式为准。";
@@ -201,6 +215,7 @@ static NSString *reaction(int t) {
     (void)note;
     [self.timer invalidate];
     [NSWorkspace.sharedWorkspace.notificationCenter removeObserver:self];
+    [NSNotificationCenter.defaultCenter removeObserver:self];
 }
 @end
 
@@ -209,12 +224,15 @@ int main(int argc, const char **argv) {
         if (argc==2 && !strcmp(argv[1],"--self-test")) {
             // No device, window, AppleScript execution or administrator prompt in CI.
             const char *cpu="version=1 available=1 mode=4 panel_off=0 age_ns=8000000 power_mode=0 thermal_level=0\n";
-            const char *battery="battery: st=4 fl=11 ans=85 temp=2950\nbattery-raw: temp=2950 valid=20\n";
+            const char *battery="battery: st=4 fl=11 ans=85 temp=2950\nbattery-raw: temp=2950 valid=a1 temp_age_ms=10 inhibited=0\ncharger: on=0\n";
+            const char *legacy="battery: st=4 fl=11 ans=85 temp=2950\nbattery-raw: temp=2950 valid=a1\ncharger: on=0\n";
             PowerSample s=power_parse(battery,cpu,0);
             ChargeClock now={0};
             power_freshness(&s,&now,1);
             if (!can_switch(s,1) || can_switch(s,0) || can_switch(s,2) ||
                 can_switch(power_parse(NULL,NULL,-1),1) ||
+                can_switch(power_parse(legacy,cpu,0),1) ||
+                power_confirmation(s,1,12)!=PowerTimedOut ||
                 ![modeTitle(1) isEqualToString:@"低功耗"] || ![reaction(0) isEqualToString:@"正常"]) return 1;
             puts("PASS Sheng Power self-test (synthetic data, no hardware access)");
             return 0;

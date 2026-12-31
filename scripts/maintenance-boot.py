@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Inspect sheng v4 images and publish only the 8 GiB maintenance boot and SHA256."""
+"""Validate the 8 GiB sheng boot, its checksum and its local build record."""
 import argparse
 import gzip
 import hashlib
-import io
 import json
 import os
 from pathlib import Path
+import re
 import struct
 import subprocess
 import tempfile
@@ -16,14 +16,15 @@ import urllib.request
 import zipfile
 import zlib
 
-from pyfatfs.PyFatFS import PyFatFS
-from uefi_firmware import efi_compressor as efi
-
 ROOT = Path(__file__).resolve().parents[1]
 PROFILE = 'macos-27.3-26C5035r'
 CONFIG = '/EFI/UniXNU/unixnu.toml'
 DATA = '/EFI/UniXNU/Payloads/scratch-data.img'
+KERNEL = '/EFI/UniXNU/Payloads/kernel.macho'
+FILES = {KERNEL + suffix for suffix in ('', '.adt', '.crypto-hmac.json', '.gpuaddon', '.trustcache', '.vroot')}
+FILES.add(DATA)
 NAME = 'boot-8gb.img'
+MANIFEST = 'boot-8gb.json'
 MAX = 202375168
 PAGE = 4096
 MAGIC = b'UNXNFAT1'
@@ -31,6 +32,12 @@ CHUNK = 1024**2
 # Verified against the preserved-seed SHA in the successful 2a3fb9c package log.
 SEED_SHA = '0b4cc9de6e5b1ee8f59766ca73981833f1ba4cbdd539b9d82b1b7f8e9e085a39'
 OLD_IMAGE = 'bfd8d17792f126b6f83b4eee968c2bbcb006bec2a166b3054040b28821e802b1'
+# The kernel in the verified reference boot includes the payload-stage probes.
+OLD_KERNEL = 'd2dfedec37032cba09a505dc8a53cfaab08c48b1e8705370e22409eab50ab2ae'
+OLD_COMMIT = '2a3fb9c965ef56f256a97c9b5736a245a2522fc8'
+OLD_ARCHIVE = '500f339b09e7312bfaaba7907e84e6d89305e94e9a008efa8d02e6dd56cf1f36'
+RC1_IMAGE = '725414134021542044ad7b21120e2bc619a9bc9e9bae159670886f7dea45feea'
+STAMP = re.compile(rb'sheng/26C5035r/8gb/16k/([0-9a-f]{40})\x00')
 ARGS_SHA = 'aabcc4cc4df27a3ed8121e576f9480867b18b09f68de3277b968bba5deefc3b4'
 FORK = 'DamienZCollins/UniXNU-sheng'
 BRANCH = 'sheng-8g-v112-aks-defaults-20261231'
@@ -53,6 +60,7 @@ def profile():
 
 
 def unpack(image):
+    from uefi_firmware import efi_compressor as efi
     require(PAGE < len(image) <= MAX and image[:8] == b'ANDROID!', 'Not a sheng boot image')
     size, ramdisk, _, header = struct.unpack_from('<4I', image, 8)
     version, = struct.unpack_from('<I', image, 40)
@@ -63,7 +71,8 @@ def unpack(image):
     stream = zlib.decompressobj(31)
     arm = stream.decompress(image[PAGE:PAGE+size], MAX)
     dtb = stream.unused_data
-    require(stream.eof and dtb.startswith(b'\xd0\x0d\xfe\xed'), 'Invalid gzip or missing DTB')
+    require(stream.eof and len(dtb) >= 40 and dtb.startswith(b'\xd0\x0d\xfe\xed')
+            and struct.unpack_from('>I', dtb, 4)[0] == len(dtb), 'Invalid gzip or DTB size')
     require(arm[56:60] == b'ARMd' and struct.unpack_from('<Q', arm, 16)[0] == len(arm),
             'Invalid arm64 Image size')
     pos = arm.rindex(MAGIC)
@@ -83,20 +92,90 @@ def unpack(image):
         entries.append(encoded)
         raw.extend(block)
         end = start + length + (-length % 8)
+        require(not any(packed[start+length:end]), 'Unexpected data in EFI alignment gap')
     require(len(packed) == end + (-end % PAGE) and not any(packed[end:]), 'Bad payload padding')
     return image[:PAGE], arm[:pos], dtb, entries, raw
 
 
+def check_addon(addon, manifest):
+    """Check the installed service copies, stock firmware and release-only inputs."""
+    wanted = {manifest['prefix'] + '/' + name: spec for name, spec in manifest['files'].items()}
+    services = {'fingerprint/sheng-biometricd', 'libexec/biometrickitd'}
+    manual = 'test/share/manual-session'  # Also present on a normal desktop without test agents.
+    service_hashes = set()
+    require(len(addon) >= 24 and addon[:8] == b'NGPUADD2' and
+            struct.unpack_from('<Q', addon, 16)[0] == len(addon), 'Invalid addon')
+    offset, seen = 24, set()
+    for _ in range(struct.unpack_from('<I', addon, 8)[0]):
+        require(offset + 24 <= len(addon), 'Truncated addon header')
+        length, mode, size, packed = struct.unpack_from('<IIQQ', addon, offset)
+        offset += 24
+        name = addon[offset:offset+length]
+        require(1 < length <= 160 and len(name) == length and name.endswith(b'\0')
+                and b'\0' not in name[:-1], 'Invalid addon name')
+        name = name[:-1].decode()
+        require(name not in seen and not any(part in ('', '.', '..') for part in name.split('/')),
+                'Duplicate or unsafe addon member')
+        leaf = name.rsplit('/', 1)[-1].lower()
+        require(leaf != 'join.txt' and (name == manual or not name.lower().startswith('test/')) and
+                not leaf.startswith('org.unixnu.test.'), 'Private network or test input in release addon')
+        seen.add(name)
+        offset += length + (-length % 8)
+        require(offset + packed <= len(addon), 'Truncated addon data')
+        if name in wanted or name in services or name == manual:
+            require(0 < size <= 16 * CHUNK, 'Invalid addon member size')
+            stream = zlib.decompressobj()
+            try:
+                data = stream.decompress(addon[offset:offset+packed], size + 1)
+            except zlib.error as exc:
+                raise ValueError('Invalid addon member compression') from exc
+            require(stream.eof and not stream.unused_data and len(data) == size, 'Invalid addon member')
+            if name == manual:
+                require(data == b'1\n', 'Unattended test session in release addon')
+            elif name in wanted:
+                spec = wanted[name]
+                require(size == spec['bytes'] and digest(data) in [spec['sha256'], *spec.get('alt_sha256', [])],
+                        'Unrecognized fingerprint firmware')
+            else:
+                require(mode & 0o111 and size >= 32 and data[:8] == b'\xcf\xfa\xed\xfe\x0c\0\0\x01'
+                        and struct.unpack_from('<I', data, 12)[0] == 2, 'Expected an executable arm64 service')
+                service_hashes.add(digest(data))
+        offset += packed + (-packed % 8)
+    require(offset == len(addon) and manual in seen and wanted.keys() <= seen and services <= seen and len(service_hashes) == 1,
+            'Missing fingerprint firmware or service, or invalid addon length')
+
+
+def inspect_files(fs):
+    paths = list(fs.walk.files())
+    require(len(paths) == len(FILES) + 1 and set(paths) == FILES | {CONFIG}, 'Unexpected payload file set')
+    config = fs.readbytes(CONFIG)
+    seed = fs.readbytes(DATA)
+    require(digest(seed) == SEED_SHA, 'Installation seed mismatch')
+    hashes = {DATA: SEED_SHA}
+    for path in sorted(FILES - {DATA}):
+        blob = fs.readbytes(path)
+        require(blob, f'Empty payload file: {path}')
+        hashes[path] = digest(blob)
+        if path == KERNEL:
+            require(blob[:4] == b'\xcf\xfa\xed\xfe', 'Unexpected kernel format')
+            if hashes[path] == OLD_KERNEL:
+                commit = OLD_COMMIT
+            else:
+                stamps = set(STAMP.findall(blob))
+                require(len(stamps) == 1, 'Missing or conflicting maintenance kernel revision')
+                commit = stamps.pop().decode()
+        if path == KERNEL + '.gpuaddon':
+            check_addon(blob, json.loads((ROOT / 'firmware/fingerprint/manifest.json').read_bytes()))
+    return config, seed, hashes, commit
+
+
 def inspect(raw):
+    from pyfatfs.PyFatFS import PyFatFS
     with tempfile.TemporaryDirectory() as tmp:
         volume = Path(tmp) / 'payload.fat'
         volume.write_bytes(raw)
         with PyFatFS(str(volume), read_only=True) as fs:
-            config, seed = fs.readbytes(CONFIG), fs.readbytes(DATA)
-            require(digest(seed) == SEED_SHA, 'Installation seed mismatch')
-            hashes = {p: digest(fs.readbytes(p)) for p in fs.walk.files() if p != CONFIG}
-            require(len(hashes) == 7 and DATA in hashes, 'Unexpected payload file set')
-    return config, seed, hashes
+            return inspect_files(fs)
 
 
 def maintenance_menu(config, old):
@@ -125,17 +204,67 @@ def maintenance_menu(config, old):
 
 def verify_menu(config):
     menu = tomllib.loads(config.decode('utf-8'))
-    require(menu['boot']['default'] == 'xnu' and
-            [e['id'] for e in menu['entry']] == ['xnu', 'reset', 'shutdown'] and
-            menu['entry'][0]['args'] == profile() and menu['entry'][0]['title'] == 'Boot' and
-            not any(word in config.lower() for word in
-                    (b'initialize', b'data-reset', b'passcode-reset', b'confirm_args')),
-            'Unsafe maintenance menu')
+    # Match the entire emitted schema. Python's True == 1 would otherwise accept TOML type changes.
+    expected = {
+        'version': 1, 'boot': {'timeout': 1, 'default': 'xnu'}, 'kits': {'autoload': False},
+        'entry': [
+            {'id': 'xnu', 'title': 'Boot', 'type': 'xnu', 'path': 'Payloads/kernel.macho',
+             'initrd': 'Payloads/scratch-data.img', 'args': profile()},
+            {'id': 'reset', 'title': 'Restart', 'type': 'action', 'action': 'reset'},
+            {'id': 'shutdown', 'title': 'Power off', 'type': 'action', 'action': 'shutdown'},
+        ],
+    }
+    require(menu == expected and type(menu['version']) is int and type(menu['boot']['timeout']) is int
+            and menu['kits']['autoload'] is False, 'Unexpected maintenance menu or Boot parameters')
 
 
-def repack(image, old):
+def check_reports(boot, payload, release, defines, image, shim, dtb, raw, hashes):
+    """Compare the files in the image with the pinned UniXNU build outputs."""
+    image_sha = digest(image)
+    require(boot['image_sha256'] == image_sha and boot['image_bytes'] == len(image)
+            and boot['header_version'] == 4 and boot['dtb_sha256'] == digest(dtb),
+            'Boot report mismatch')
+    offset = boot['shim_bytes']
+    require(0 < offset < len(shim) and len(shim) - offset == int(defines['FD_SIZE'], 0)
+            and digest(shim[offset:]) == boot['selected_fd_sha256'] == boot['fd_sha256']
+            and defines['DEVICE_MODEL'] == 'sheng' and defines['SHENG_RAM_GB'] == '8',
+            'UEFI source or 8 GB build definition mismatch')
+    require(release['device'] == 'sheng' and release['os_profile'] == PROFILE
+            and release['configuration'] == 'sheng_macos_defconfig'
+            and release['outputs']['boot.img']['sha256'] == image_sha
+            and release['kernel_command_line'] == payload['kernel_args'] == profile(),
+            'Unexpected device, configuration, image or command line')
+    require(release['outputs']['payload.img']['sha256'] == payload['payload_sha256'] == digest(raw),
+            'FAT volume does not match the build')
+    # Kernel entry probes change the staged copy. Compare the payload-specific digest.
+    for key, name in [('payload_kernel', KERNEL), ('adt', KERNEL + '.adt'), ('gpu_addon', KERNEL + '.gpuaddon'),
+                      ('trust_cache', KERNEL + '.trustcache'), ('data_ramdisk', DATA)]:
+        require(payload[key + '_sha256'] == hashes[name], f'Build input mismatch: {key}')
+
+
+def verify_source(work, image, shim, dtb, raw, hashes, commit):
+    require(commit != OLD_COMMIT and commit == os.environ.get('SHENG_MAINTENANCE_COMMIT'),
+            'Missing or unexpected maintenance build ID')
+    require(commit == subprocess.check_output(['git', '-C', ROOT, 'rev-parse', 'HEAD'], text=True).strip(),
+            'Device revision changed during the build')
+    board = tomllib.loads((ROOT / 'board.toml').read_text(encoding='utf-8'))
+    fd = ROOT.parent / 'uefi-sheng' / board['firmware']['fd'].format(target='DEBUG')
+    reports = [work / 'boot/boot.json', work / 'payload/payload.json', work / 'package.manifest.json',
+               fd.parents[1] / '.unixnu-defines.json']
+    boot, payload, release, defines = (json.loads(p.read_bytes()) for p in reports)
+    require(digest(fd.read_bytes()) == boot['fd_sha256'], 'Built firmware differs from its report')
+    check_reports(boot, payload, release, defines, image, shim, dtb, raw, hashes)
+
+
+def repack(image, old, work=None):
+    from uefi_firmware import efi_compressor as efi
     header, shim, dtb, entries, raw = unpack(image)
-    config, _, hashes = inspect(raw)
+    config, _, hashes, commit = inspect(raw)
+    if old:
+        require(digest(image) == OLD_IMAGE and commit == OLD_COMMIT, 'Expected the verified reference boot')
+    else:
+        require(work is not None, 'Source build metadata required')
+        verify_source(work, image, shim, dtb, raw, hashes, commit)
     new = maintenance_menu(config, old)
     require(raw.count(config) == 1, 'Expected one contiguous menu')
     offset = raw.index(config)
@@ -160,10 +289,39 @@ def repack(image, old):
     h2, s2, t2, _, raw2 = unpack(result)
     require(h2 == page and s2[:16] == shim[:16] and s2[24:] == shim[24:] and
             dtb == t2 and raw == raw2, 'Repacked image failed round trip')
-    config2, _, hashes2 = inspect(raw2)
-    require(config2 == new and hashes == hashes2, 'Non-menu payload changed')
+    config2, _, hashes2, commit2 = inspect(raw2)
+    require(config2 == new and hashes == hashes2 and commit2 == commit, 'Non-menu payload changed')
     verify_menu(config2)
-    return result
+    return result, record(result, config2, hashes2, commit2)
+
+
+def record(image, config, hashes, commit):
+    return dict(schema=1, device='sheng', profile=PROFILE, ram_gb=8, cpu_page_bytes=16384,
+                kernel_commit=commit, kind='reference-repack' if commit == OLD_COMMIT else 'source',
+                image_bytes=len(image), image_sha256=digest(image), menu_sha256=digest(config),
+                files=hashes)
+
+
+def verify(path, expected_commit=None, expected_sha256=None):
+    require(path.name == NAME and PAGE < path.stat().st_size <= MAX, 'Unexpected boot image path or size')
+    image = path.read_bytes()
+    image_sha = digest(image)
+    if expected_sha256 is not None:
+        require(image_sha == expected_sha256.lower(), 'Trusted image SHA256 mismatch')
+    line = f'{image_sha}  {NAME}'
+    require(path.with_suffix('.img.sha256').read_text(encoding='ascii').strip() == line,
+            'SHA256 sidecar mismatch')
+    config, _, hashes, commit = inspect(unpack(image)[-1])
+    verify_menu(config)
+    if expected_commit is not None:
+        require(commit == expected_commit, 'Unexpected kernel source commit')
+    meta = path.with_name(MANIFEST)
+    if meta.exists() or image_sha != RC1_IMAGE:
+        require(meta.is_file() and meta.stat().st_size <= 16384, 'Build record missing or oversized')
+        require(json.loads(meta.read_bytes()) == record(image, config, hashes, commit),
+                'Build record mismatch')
+    print(f'{line}  kernel_commit={commit}  bytes={len(image)}')
+    print('Verified boot structure, menu, named payload files, original seed and fingerprint inputs.')
 
 
 def read_original_url(url):
@@ -185,39 +343,22 @@ def read_original_url(url):
     return data
 
 
-def fetch_seed():
-    # Accept only our own previous successful jobs on this branch, or the
-    # individually pinned archive whose seed was verified by the original CI.
-    require(os.environ.get('GITHUB_REPOSITORY') == FORK, 'Must run in the owning fork')
-    url = os.environ.pop('SHENG_SEED_URL', '').strip()
-    if url:
-        return read_original_url(url)
-
-    def api(path):
-        return subprocess.check_output(['gh', 'api', f'repos/{FORK}/actions/{path}'])
-    artifacts = json.loads(api('artifacts?name=sheng-8gb-boot&per_page=100'))['artifacts']
-    for item in artifacts:
-        run = item['workflow_run']
-        if item['expired'] or not run or run['head_branch'] != BRANCH:
-            continue
-        job = json.loads(api(f"runs/{run['id']}"))
-        if (job['conclusion'] == 'success' and job['event'] == 'workflow_dispatch'
-                and job['path'] == '.github/workflows/package.yml'
-                and run['head_repository_id'] == run['repository_id']):
-            artifact_id, expected = item['id'], item['digest']
-            break
-    else:
-        artifact_id = 18227243785
-        expected = 'sha256:500f339b09e7312bfaaba7907e84e6d89305e94e9a008efa8d02e6dd56cf1f36'
-    print(f'Restoring the original installation from boot artifact {artifact_id}', flush=True)
-    blob = api(f'artifacts/{artifact_id}/zip')
-    require('sha256:' + digest(blob) == expected, 'GitHub artifact digest mismatch')
-    with zipfile.ZipFile(io.BytesIO(blob)) as z:
-        require(z.getinfo(NAME).file_size <= MAX, 'Unexpected boot length')
-        image = z.read(NAME)
-    if artifact_id == 18227243785:
+def fetch_seed(archive):
+    # The historical Actions upload expired. Use its exact local copy or an
+    # explicitly supplied URL. Never search public artifacts for a new seed.
+    if archive is not None:
+        with archive.open('rb') as source:
+            require(hashlib.file_digest(source, 'sha256').hexdigest() == OLD_ARCHIVE,
+                    'Expected the original 2a3fb9c ZIP')
+            source.seek(0)
+            with zipfile.ZipFile(source) as z:
+                require(z.namelist() == [NAME] and z.getinfo(NAME).file_size <= MAX, 'Wrong boot archive')
+                image = z.read(NAME)
         require(digest(image) == OLD_IMAGE, 'Unexpected original image')
-    return inspect(unpack(image)[-1])[1]
+        return inspect(unpack(image)[-1])[1]
+    require(os.environ.get('GITHUB_REPOSITORY') == FORK and
+            os.environ.get('GITHUB_REF') == 'refs/heads/' + BRANCH, 'Unexpected workflow source')
+    return read_original_url(os.environ.pop('SHENG_SEED_URL', '').strip())
 
 
 def main():
@@ -225,41 +366,46 @@ def main():
     parser.add_argument('action', choices=['restore', 'check-seed', 'verify', 'repack', 'publish'])
     parser.add_argument('path', type=Path)
     parser.add_argument('--out', type=Path)
+    parser.add_argument('--from-archive', type=Path, help='Recover the original seed from the preserved 2a3fb9c ZIP')
+    parser.add_argument('--expected-commit', help='Full source commit required in the packaged kernel')
+    parser.add_argument('--expected-sha256', help='Trusted final boot SHA256 from a separate source')
     args = parser.parse_args()
+    if args.action != 'verify' and (args.expected_commit is not None or args.expected_sha256 is not None):
+        parser.error('Expected image and kernel identifiers only apply to verify')
+    if args.action != 'restore' and args.from_archive is not None:
+        parser.error('--from-archive only applies to restore')
     profile()
     if args.action == 'restore':
-        data = fetch_seed()
-        with args.path.open('xb') as dest:
+        require(not args.path.resolve().is_relative_to(ROOT), 'Keep the seed outside the checkout')
+        data = fetch_seed(args.from_archive)
+        with os.fdopen(os.open(args.path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'wb') as dest:
             dest.write(data)
         return
     if args.action == 'check-seed':
         require(digest(args.path.read_bytes()) == SEED_SHA, 'Missing or incorrect installation seed')
         print('Original seed verified')
         return
+    if args.action == 'verify':
+        verify(args.path, args.expected_commit, args.expected_sha256)
+        return
     require(PAGE < args.path.stat().st_size <= MAX, 'Unexpected boot image size')
     image = args.path.read_bytes()
-    if args.action == 'verify':
-        expected = f'{digest(image)}  {NAME}'
-        require(args.path.name == NAME and args.path.with_suffix('.img.sha256').read_text().strip() == expected,
-                'SHA256 sidecar mismatch')
-        config, _, _ = inspect(unpack(image)[-1])
-        verify_menu(config)
-        print(expected, len(image), 'bytes. Menu, v4, 7 other files and original seed verified.')
-        return
     old = args.action == 'repack'
     if old:
         require(digest(image) == OLD_IMAGE, 'Only the exact 2a3fb9c CI image may be used for baseline repack')
     else:
         require(args.path.name == NAME and args.path.parent.name == 'boot', 'Expected 8 GiB build path')
-        report = json.loads(args.path.with_name('boot.json').read_text())
-        require(report['image_sha256'] == digest(image) and report['image_bytes'] == len(image),
-                'Build manifest mismatch')
     require(args.out and not args.out.exists(), 'Select a new output directory')
-    result = repack(image, old)
-    args.out.mkdir(parents=True)
-    (args.out / NAME).write_bytes(result)
-    line = f'{digest(result)}  {NAME}\n'
+    require(not args.out.resolve().is_relative_to(ROOT), 'Keep the boot output outside the checkout')
+    result, manifest = repack(image, old, args.path.parent.parent)
+    args.out.mkdir(mode=0o700, parents=True)
+    line = f'{manifest["image_sha256"]}  {NAME}\n'
+    # Publish the image last. Never leave a partial boot file at its final path.
+    (args.out / MANIFEST).write_text(json.dumps(manifest, sort_keys=True, indent=2) + '\n', encoding='utf-8')
     (args.out / (NAME + '.sha256')).write_bytes(line.encode('ascii'))
+    pending = args.out / (NAME + '.partial')
+    pending.write_bytes(result)
+    pending.rename(args.out / NAME)
     print(line.strip(), len(result), 'bytes. Verified, no hardware run.')
 
 

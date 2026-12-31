@@ -30,6 +30,7 @@ extern "C" {
 #define SHENG_BATTMGR_FCC_MIN_UA 300000u
 #define SHENG_BATTMGR_FCC_DEFAULT_UA 22000000u
 #define SHENG_BATTMGR_THERMAL_MAX_DEFAULT 15u
+#define SHENG_BATTMGR_THERMAL_MAX_TRIES 3u
 #define SHENG_BATTMGR_INPUT_SUSPEND 0x2au
 #define SHENG_BATTMGR_SMART_CHG 0x70u
 #define SHENG_SMART_CHG_NAV_ENABLE 0x03u
@@ -58,6 +59,12 @@ enum {
     BmUsbAdapter, BmUsbLimit, BmUsbMax, BmChargeType, BmThermalLevel, BmChargeCurrent, BmRealType, BmPowerMax, BmPdVerified,
     BmAuthentic, BmSlaveAuthentic, BmInputSuspend, BmSmartChg, BmHealth, BmSoh, BmThermalLevelMax, BmFields
 };
+
+/* SET replies have no request identifier. Allow for up to one retry window of late replies. */
+typedef struct {
+    uint32_t target[SHENG_BATTMGR_THERMAL_MAX_TRIES];
+    uint8_t count, withheld;
+} ShengBattmgrTimeouts;
 
 typedef struct {
     int32_t value[BmFields];
@@ -101,6 +108,7 @@ typedef struct {
     uint8_t fcc_tries;
     uint32_t fcc_sets;
     int32_t fcc_result;
+    ShengBattmgrTimeouts late_thermal, late_fcc;
 } ShengBattmgr;
 
 /* What a power source shows. Temperatures are hundredths of a degree Celsius, as the firmware reports them. The charge comes from the

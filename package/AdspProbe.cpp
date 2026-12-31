@@ -109,10 +109,13 @@ struct ShengAdspChannel {
     QcomGlinkChannel *glink;
     Message *queue;  // kQueue slots
     uint32_t head, count;
+    uint32_t pmicSession;
+    bool pmicBlocked;
 };
 namespace {
 ShengAdspChannel gClients[kClients];
 uint32_t gClientCount;
+uint32_t gPmicSession;  // DSP thread only, sampled during the synchronous up callback
 IOLock *gClientLock;
 
 void wake(uint32_t bits) {
@@ -423,6 +426,21 @@ template <typename F> bool waitUntil(uint32_t ms, F done) {
 // ---- client glue (DSP thread side) ----
 void clientState(void *context, QcomGlinkChannel *, int up) {
     ShengAdspChannel *c = static_cast<ShengAdspChannel *>(context);
+    // Only poll delivers state changes, on this thread and outside pumpSends.
+    // The PMIC work loop rebuilds requests after reconnect. Its old timers
+    // must not refill the queue between this callback and that reset.
+    if (!strcmp(c->name, "PMIC_RTR_ADSP_APPS")) {
+        IOLockLock(gClientLock);
+        if (!up) {
+            c->head = c->count = 0;
+            c->pmicSession = 0;
+            c->pmicBlocked = true;
+        } else {
+            if (++gPmicSession == 0) ++gPmicSession;
+            c->pmicSession = gPmicSession;
+        }
+        IOLockUnlock(gClientLock);
+    }
     if (c->client.state) c->client.state(c->context, up);
 }
 void clientReceive(void *context, QcomGlinkChannel *, const uint8_t *data, uint32_t length) {
@@ -673,11 +691,24 @@ extern "C" ShengAdspChannel *sheng_adsp_channel(const char *name, uint32_t inten
     return c;
 }
 
+extern "C" uint32_t sheng_adsp_pmic_session(void) {
+    return gPmicSession;
+}
+
+extern "C" int sheng_adsp_pmic_resume(ShengAdspChannel *c, uint32_t session) {
+    if (!c || !session) return -1;
+    IOLockLock(gClientLock);
+    const bool current = c->pmicSession == session;
+    if (current) c->pmicBlocked = false;
+    IOLockUnlock(gClientLock);
+    return current ? 0 : -1;
+}
+
 extern "C" int sheng_adsp_send(ShengAdspChannel *c, const void *data, uint32_t length) {
     if (!c || !data || !length) return -2;
     if (length > SHENG_ADSP_MAX_MESSAGE) return -1;
     IOLockLock(gClientLock);
-    if (c->count == kQueue) {IOLockUnlock(gClientLock); return -1;}
+    if (c->pmicBlocked || c->count == kQueue) {IOLockUnlock(gClientLock); return -1;}
     Message &m = c->queue[(c->head + c->count) % kQueue];
     memcpy(m.data, data, length);
     m.length = length;

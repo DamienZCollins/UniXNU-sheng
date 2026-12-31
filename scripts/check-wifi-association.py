@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise WifiNet's production association decoder with fixed wire fixtures."""
+"""Exercise WifiNet's association decoder and scan lifecycle with fixed wire fixtures."""
 from pathlib import Path
 import hashlib
 import json
@@ -18,14 +18,20 @@ def section(start, end):
 types = 'struct assoc_parameters {' + section('struct assoc_parameters {', 'struct link_event')
 assertions = 'static_assert(sizeof(assoc_parameters)' + section(
     'static_assert(sizeof(assoc_parameters)', 'static_assert(sizeof(channels_list)')
-decoder = 'int copy_in(' + section('int copy_in(', 'unsigned gResultsShown;')
+decoder = 'int copy_in(' + section('int copy_in(', '// The regulatory country')
 join = 'int associate(apple80211req &rq) {' + section('case kAssociate: {', 'case kDisassociate:')
 events = section('// events\n', 'using channel')
 link_type = 'struct link_event {' + section('struct link_event {', 'static_assert(sizeof(scan_result)')
-notifications = 'void post_event(' + section('void post_event(', '// ---- what the module tells us ----')
-callbacks = 'void on_scan_done(' + section('void on_scan_done(', '// What the address configuration exchanges')
+notifications = 'int post_event(' + section('int post_event(', '// ---- what the module tells us ----')
+state = 'bool gPower = true;' + section('bool gPower = true;', 'bool gKeepJoin;')
+state += 'IOSimpleLock *gScanLock;' + section('IOSimpleLock *gScanLock;', 'uint64_t continuous_ms()')
+callbacks = 'void publish_scan_event(' + section('void publish_scan_event(', '// What the address configuration exchanges')
 callbacks += 'int bounds(apple80211req &rq) { uint32_t w[4]{}; ' + section('case kRssiBounds:', 'case kDriverVersion:') + '}\n'
 callbacks += 'int abort_scan() { ' + section('case kAbortScan:', 'case kVirtualIfState:') + '}\n'
+callbacks += 'int clear_cache() { ' + section('case kScanCacheClear:', 'case kLocale:') + '}\n'
+callbacks += 'extern "C" {\nvolatile uint32_t sheng_wifi_sleep_off_enabled;' + section('volatile uint32_t sheng_wifi_sleep_off_enabled;', '#if !SHENG_WIFI_ETHERNET')
+startup = 'extern "C" bool sheng_wifi_net_start(' + source.split('extern "C" bool sheng_wifi_net_start(', 1)[1].rsplit('#endif', 1)[0]
+assert "'_nw_mainline_p2p_coex_get'" in (root / 'scripts/build-ath12k-wifi.py').read_text()
 power = 'int power(apple80211req &rq) {' + section('case kPower: {', 'case kScanReq:')
 power_get = 'int power_get(apple80211req &rq) { nw_wifi_status st; visible_status(st); uint32_t w[6]{}; w[0]' + section('case kPower: w[0]', 'case kState:') + '}\n'
 scan = 'int scan(apple80211req &rq, uint32_t type = kScanReq) { struct Out { uint8_t raw[5120]; } out{}; nw_wifi_status st; visible_status(st);' + section('case kScanReq: case kScanReqMultiple: {', 'case kAssociate:')
@@ -45,15 +51,18 @@ prefix = r'''
 #include <cstring>
 #include <cerrno>
 #include <cstdio>
+#include <functional>
+#include <mutex>
+#include <thread>
 #include <vector>
 #include "nw_abi.h"
+#include "nw_p2p_awdl.h"
 #include "WifiScan.h"
 #include "WifiScanPolicy.h"
 #define SHENG_POWER_POLICY_IMPL 1
 #include "ShengPowerPolicy.h"
 volatile uint32_t sheng_power_mode = SHENG_PM_AUTO;
 static volatile uint32_t gPowerSaveMode;
-static uint64_t gLastPsScanMs;
 static uint64_t mock_now_ms = 100000;
 static int mock_bss_count, pool_trims;
 static void nw_wifi_buffer_pool_trim_mock() { ++pool_trims; }
@@ -62,12 +71,26 @@ using test_user_addr_t = uintptr_t;
 #define user_addr_t test_user_addr_t
 struct apple80211req { uint32_t req_len; user_addr_t req_data; uint32_t req_kernel = 0; int32_t req_val = 0; };
 static bool copy_fault, gUserJoin, gKeyed, gKeepJoin, had_bssid, had_key;
-static sheng_wifi_air gAir;
-static uint64_t gLinkUpMs;
-struct { uint32_t mhz[SHENG_WIFI_SCAN_FREQUENCIES]; uint32_t count; bool wildcard, success; unsigned active; } gScanPending;
 static uint64_t continuous_ms() { return mock_now_ms; }
 static constexpr uint32_t kScanReq = 10, kScanTypeCached = 3;
-static bool gPower = true, gLinkSuppressed, gAssocModern, gJoinPending;
+static bool gAssocModern, gJoinPending;
+using IOSimpleLock = std::mutex;
+static IOSimpleLock testLock;
+static thread_local bool locked;
+static bool hardware_scanning;
+static void nw_mainline_p2p_coex_get(nw_sta_coex_state *out) {
+    assert(!locked);
+    out->scanning = hardware_scanning;
+}
+static bool lock_failure, attach_failure;
+static unsigned live_locks, attachments, registrations;
+static IOSimpleLock *IOSimpleLockAlloc() {
+    if (lock_failure) return nullptr;
+    assert(live_locks == 0); ++live_locks; return &testLock;
+}
+static void IOSimpleLockFree(IOSimpleLock *p) { assert(p == &testLock && !locked && live_locks == 1); --live_locks; }
+static void IOSimpleLockLock(IOSimpleLock *p) { assert(p && !locked); p->lock(); locked = true; }
+static void IOSimpleLockUnlock(IOSimpleLock *p) { assert(locked); locked = false; p->unlock(); }
 static uint32_t gConnectionId, gLastCleanedConnectionId;
 static uint32_t gVirtualIfState[5];
 static int gAssocResult, calls, connect_error;
@@ -75,27 +98,45 @@ static int disconnects;
 static bool disconnect_queued, hold_disconnect;
 static unsigned sleep_ms;
 static nw_wifi_status physical;
-static void nw_wifi_status_get_mock(nw_wifi_status *st) { *st = physical; }
-static void nw_wifi_disconnect_mock() { ++disconnects; disconnect_queued = true; }
+static std::function<void()> during_disconnect;
+static std::function<void(int)> during_power;
+static void nw_wifi_status_get_mock(nw_wifi_status *st) { assert(!locked); *st = physical; }
+static void nw_wifi_disconnect_mock() {
+    assert(!locked); if (during_disconnect) during_disconnect();
+    ++disconnects; disconnect_queued = true;
+}
 static int nw_wifi_teardown_pending_mock() { return disconnect_queued ? 1 : 0; }
-static int power_calls, last_power;
-static void nw_wifi_power_mock(int enabled) { power_calls++; last_power = enabled; }
+static int power_calls, last_power, last_awdl;
+static void nw_wifi_power_mock(int enabled) {
+    assert(!locked); if (during_power) during_power(enabled);
+    power_calls++; last_power = enabled;
+}
 static void (*sheng_wifi_awdl_radio_power)(int) = nullptr;
-static void sheng_wifi_wake() {}
-static unsigned gScanning, gScanCursor, gResultsShown, scan_calls;
+static bool wifiM3Available() { return false; }
+static void sheng_wifi_wake() { assert(!locked); }
+static unsigned scan_calls;
 static int scan_error;
+static std::function<void()> on_submit, on_arm, before_post;
+static unsigned fail_event;
 using thread_call_t = void *;
 using thread_call_param_t = void *;
 static constexpr int kMillisecondScale = 1;
 static bool allocation_failure;
 static void *scheduled;
 static unsigned timers;
-static void *thread_call_allocate(void (*)(void *, void *), void *) { return allocation_failure ? nullptr : reinterpret_cast<void *>(1); }
-static void clock_interval_to_deadline(unsigned, int, uint64_t *value) { *value = 1; }
-static void thread_call_free(void *) {}
-static void thread_call_enter1_delayed(void *, void *ticket, uint64_t) { ++timers; scheduled = ticket; }
+static void *thread_call_allocate(void (*)(void *, void *), void *) { assert(!locked); return allocation_failure ? nullptr : reinterpret_cast<void *>(1); }
+static uint64_t mock_awake_ms = 1000;
+static uint64_t completed_step_ms;
+static uint64_t sheng_wifi_completed_step_ns() { return completed_step_ms * 1000000ull; }
+static void absolutetime_to_nanoseconds(uint64_t value, uint64_t *ns) { *ns = value * 1000000ull; }
+static void clock_interval_to_deadline(unsigned ms, int, uint64_t *value) { assert(!locked); *value = mock_awake_ms + ms; }
+static void thread_call_enter1_delayed(void *, void *ticket, uint64_t) {
+    assert(!locked); if (on_arm) on_arm(); ++timers; scheduled = ticket;
+}
 static int nw_wifi_bss_count_mock() { return mock_bss_count; }
-static int nw_wifi_scan_mock(const uint8_t *, size_t length) { assert(length <= 32); scan_calls++; return scan_error; }
+static int nw_wifi_scan_mock(const uint8_t *, size_t length) {
+    assert(!locked && length <= 32); scan_calls++; if (on_submit) on_submit(); return scan_error;
+}
 #define nw_wifi_bss_count nw_wifi_bss_count_mock
 static int nw_wifi_scan_frequencies_mock(const uint8_t *ssid, size_t length, const uint32_t *, size_t) {
     return nw_wifi_scan_mock(ssid, length);
@@ -113,7 +154,10 @@ static void IOSleep(unsigned ms) {
 static int gIf = 1;
 static constexpr unsigned IFF_RUNNING = 0x40;
 static constexpr unsigned KEV_VENDOR_APPLE = 1, KEV_NETWORK_CLASS = 1, KEV_DL_SUBCLASS = 2;
-static constexpr unsigned KEV_DL_LINK_ON = 16, KEV_DL_LINK_OFF = 17, IFNET_FAMILY_ETHERNET = 2;
+static constexpr unsigned KEV_DL_LINK_ON = 16, KEV_DL_LINK_OFF = 17;
+#if !SHENG_WIFI_ETHERNET
+static constexpr unsigned IFNET_FAMILY_ETHERNET = 2;
+#endif
 static unsigned if_flags;
 struct net_event_data { uint32_t if_family, if_unit; char if_name[16]; };
 struct kev_msg {
@@ -126,6 +170,9 @@ static int ifnet_set_flags(int, unsigned flags, unsigned mask) {
     if_flags = (if_flags & ~mask) | (flags & mask); return 0;
 }
 static int sheng_kev_post(kev_msg *msg) {
+    assert(!locked);
+    if (msg->kev_class == 6 && msg->event_code == 10 && before_post) before_post();
+    if (fail_event == msg->event_code) return ENOBUFS;
     Event event{msg->kev_class, msg->event_code, {}};
     for (auto &v : msg->dv) {
       if (!v.data_length) break;
@@ -133,10 +180,21 @@ static int sheng_kev_post(kev_msg *msg) {
     }
     sent.push_back(event); return 0;
 }
+#if SHENG_WIFI_ETHERNET
+static void sheng_ethernet_wifi_speed(uint64_t) {}
+static void sheng_ethernet_wifi_link(bool up) {
+    ifnet_set_flags(gIf, up ? IFF_RUNNING : 0, IFF_RUNNING);
+    kev_msg msg{}; msg.kev_class = KEV_NETWORK_CLASS; msg.kev_subclass = KEV_DL_SUBCLASS;
+    msg.event_code = up ? KEV_DL_LINK_ON : KEV_DL_LINK_OFF;
+    sheng_kev_post(&msg);
+}
+#else
+static void publish_registry(const char *) {}
+#endif
 static uint8_t seen_ssid[32], seen_bssid[6];
 static char seen_key[64];
 static size_t seen_ssid_length, seen_key_length;
-static void log(int, const char *, ...) {}
+static void log(int, const char *, ...) { assert(!locked); }
 static int copyin(user_addr_t src, void *dst, size_t size) {
     if (copy_fault) return EFAULT;
     memcpy(dst, reinterpret_cast<const void *>(src), size); return 0;
@@ -159,8 +217,23 @@ static int nw_wifi_connect_mock(const uint8_t *ssid, size_t length, const uint8_
     return connect_error;
 }
 #define nw_wifi_connect nw_wifi_connect_mock
+using thread_t = void *;
+static constexpr int KERN_SUCCESS = 0, autoJoin = 1, trafficLog = 2, gEvents = 3;
+static void PE_parse_boot_argn(const char *, uint32_t *, size_t) {}
+static int kernel_thread_start(int, void *, thread_t *) { return -1; }
+static void thread_deallocate(thread_t) { assert(false); }
+static void nw_wifi_set_events_mock(const int *) { ++registrations; }
+#define nw_wifi_set_events nw_wifi_set_events_mock
+static bool attach_wifi(const uint8_t *);
 '''
 fixtures = r'''
+static bool attach_wifi(const uint8_t *mac) {
+    assert(!net_ready() && live_locks == 1);
+    ++attachments;
+    assert(!sheng_wifi_net_start(mac)); // reentry must not publish an unfinished attachment
+    sheng_wifi_sleep_radio(1);
+    return !attach_failure;
+}
 static uint8_t wire[656];
 static void put32(unsigned offset, uint32_t value) { memcpy(wire + offset, &value, 4); }
 static apple80211req fixture(unsigned length, unsigned key_length, unsigned cipher) {
@@ -181,6 +254,17 @@ static apple80211req fixture(unsigned length, unsigned key_length, unsigned ciph
     return {length, reinterpret_cast<user_addr_t>(wire)};
 }
 int main() {
+    uint8_t mac[6]{};
+    sheng_wifi_sleep_off_enabled = 1;
+    sheng_wifi_sleep_radio(1); sheng_wifi_sleep_radio(0);
+    lock_failure = true; assert(!sheng_wifi_net_start(mac));
+    assert(!net_ready() && !gScanLock && !live_locks && !attachments);
+    lock_failure = false; attach_failure = true; assert(!sheng_wifi_net_start(mac));
+    assert(!net_ready() && !gScanLock && !live_locks && attachments == 1 && !registrations);
+    sheng_wifi_sleep_radio(1);
+    attach_failure = false; assert(sheng_wifi_net_start(mac)); assert(sheng_wifi_net_start(mac));
+    assert(net_ready() && live_locks == 1 && attachments == 2 && registrations == 1);
+    assert(!power_calls && !gSleepRadioOff); sheng_wifi_sleep_off_enabled = 0;
     for (unsigned length : {592u, 656u}) {
         const unsigned shift = length == 656 ? 4 : 0;
         auto rq = fixture(length, 32, 6);
@@ -260,7 +344,13 @@ int main() {
     // Power-off publishes a voluntary link-down and hides the asynchronous old snapshot.
     physical.state = NW_STA_UP;
     uint32_t off[6] = {1, 1, 0}; apple80211req pr = {sizeof off, reinterpret_cast<user_addr_t>(off)};
+    for (uint32_t length : {0u, 8u, 11u}) {
+        pr.req_len = length;
+        assert(power(pr) == EINVAL && powered() && !disconnects && !power_calls && sent.empty());
+    }
+    pr.req_len = 12;
     assert(power(pr) == 0 && disconnects == 1 && !gPower && gLinkSuppressed);
+    pr.req_len = sizeof off;
     assert(power_calls == 1 && last_power == 0);
     assert(!(if_flags & IFF_RUNNING) && sent.size() == 6);
     assert(sent[0].cls == 1 && sent[0].code == KEV_DL_LINK_OFF);
@@ -297,8 +387,8 @@ int main() {
     assert(power_get(rr) == 0 && radio[2] == 0);
     physical.state = NW_STA_IDLE; assert(power_get(rr) == 0 && radio[2] == 1);
     uint8_t scan_wire[128]{}; apple80211req sr = {sizeof scan_wire, reinterpret_cast<user_addr_t>(scan_wire)};
-    scan_error = -1; assert(scan(sr) == ENETDOWN && scan_calls == 1 && !gScanning);
-    scan_error = 0; assert(scan(sr) == 0 && scan_calls == 2 && gScanning);
+    scan_error = -1; assert(scan(sr) == ENETDOWN && scan_calls == 1 && gScan.phase == ScanPhase::Idle);
+    scan_error = 0; assert(scan(sr) == 0 && scan_calls == 2 && gScan.phase == ScanPhase::Radio);
     gPower = false; assert(scan(sr) == ENETDOWN && scan_calls == 2);
     on_scan_done(0);
     gPower = true; gLinkSuppressed = false; gAssocModern = true; physical.state = NW_STA_IDLE;
@@ -324,6 +414,48 @@ int main() {
     // SET POWER ON while gPower==true but radio state is NW_STA_OFF still recovers the radio.
     physical.state = NW_STA_OFF;
     assert(power(pr) == 0 && gPower && power_calls == pcalls_before + 1 && last_power == 1);
+    {
+        // A concurrent ON may retry, but cannot overtake an accepted OFF.
+        uint32_t on[6] = {1, 1, 1};
+        apple80211req enable = {sizeof on, reinterpret_cast<user_addr_t>(on)};
+        sheng_wifi_awdl_radio_power = [](int enabled) { assert(!locked); last_awdl = enabled; };
+        physical.state = NW_STA_UP; off[2] = 0;
+        during_disconnect = [&]() {
+            std::thread contender([&]() { assert(power(enable) == EBUSY); });
+            contender.join();
+        };
+        assert(power(pr) == 0 && !powered() && !last_power && !last_awdl && !gRadio.busy);
+        during_disconnect = nullptr;
+        // Sleep also blocks retries when the user had already turned the radio off.
+        physical.state = NW_STA_OFF; sheng_wifi_sleep_off_enabled = 1;
+        int previous = power_calls;
+        sheng_wifi_sleep_radio(1);
+        assert(gSleepRadioOff && power(enable) == EBUSY);
+        sheng_wifi_sleep_radio(0);
+        assert(!gSleepRadioOff && power_calls == previous && !powered());
+        // A sleep racing an accepted ON is applied after the station call returns.
+        during_power = [&](int enabled) { if (enabled) sheng_wifi_sleep_radio(1); };
+        assert(power(enable) == 0 && powered() && gSleepRadioOff && !gRadio.busy);
+        assert(!last_power && !last_awdl && power_calls == previous + 2);
+        during_power = nullptr;
+        previous = power_calls;
+        assert(power(enable) == EBUSY && power_calls == previous);
+        assert(power(pr) == 0 && !powered());
+        sheng_wifi_sleep_radio(0);
+        assert(!gSleepRadioOff && !last_power && !last_awdl && power_calls == previous);
+        // Wake/cancellation during sleep entry must leave the radio on.
+        assert(power(enable) == 0 && powered());
+        during_power = [&](int enabled) { if (!enabled) sheng_wifi_sleep_radio(0); };
+        sheng_wifi_sleep_radio(1);
+        assert(!gSleepRadioOff && !gRadio.busy && powered() && last_power && last_awdl);
+        during_power = nullptr;
+        previous = power_calls;
+        sheng_wifi_sleep_radio(0);
+        assert(power_calls == previous);
+        sheng_wifi_awdl_radio_power = nullptr; sheng_wifi_sleep_off_enabled = 0;
+        off[2] = 1;
+        puts("PASS: radio power ordering, sleep interleaving, explicit off and cancellation");
+    }
     // Preceding kDisassociate that synchronously cleared physical.state to IDLE still drains worker teardown before kAssociate.
     rq = fixture(656, 32, 6);
     physical.state = NW_STA_IDLE; disconnect_queued = true; hold_disconnect = false; gLinkSuppressed = true;
@@ -386,16 +518,16 @@ int main() {
         ps4 = 0; assert(powersave_set(pss4) == 0 && powersave_get(psq) == 0 && psq.req_val == 0);
         assert(power_calls == pcalls0 && disconnects == disc0);
         // Joined background scan is served from cache for 60 s under PS (1/2) or LPM, but NOT throttled to 60 s under MAX_THROUGHPUT (7).
-        gPower = true; gLinkSuppressed = false; physical.state = NW_STA_UP; gScanning = 0;
+        gPower = true; gLinkSuppressed = false; physical.state = NW_STA_UP;
         mock_bss_count = 3; mock_now_ms = 200000; gLinkUpMs = 100000; gLastPsScanMs = 175000;
         sheng_power_mode = SHENG_PM_LOW_POWER;
         const unsigned sc0 = scan_calls;
-        gCachedScan = nullptr; allocation_failure = true;
-        assert(scan(sr) == ENOMEM && scan_calls == sc0 && !gScanning);
+        allocation_failure = true;
+        assert(scan(sr) == ENOMEM && scan_calls == sc0 && gScan.phase == ScanPhase::Idle && !gScan.ticket);
         allocation_failure = false;
         assert(scan(sr) == 0 && scan_calls == sc0);   // 25 s < 60 s -> throttled to cache
         void *late = scheduled;
-        sheng_power_mode = SHENG_PM_AUTO; gPowerSaveMode = 7; gScanning = 0;
+        sheng_power_mode = SHENG_PM_AUTO; gPowerSaveMode = 7;
         memset(&gAir, 0, sizeof gAir);
         assert(scan(sr) == 0 && scan_calls == sc0 + 1);
         on_scan_done(1);
@@ -403,40 +535,41 @@ int main() {
         const auto completed = sent.size();
         cached_scan_done(nullptr, late);
         assert(sent.size() == completed); // radio finished before the cache timer
-        mock_now_ms = 240000; gScanning = 0; gPowerSaveMode = 0; sheng_power_mode = SHENG_PM_LOW_POWER;
+        mock_now_ms = 240000; gPowerSaveMode = 0; sheng_power_mode = SHENG_PM_LOW_POWER;
         memset(&gAir, 0, sizeof gAir);
         assert(scan(sr) == 0 && scan_calls == sc0 + 1); // 40 s < 60 s under LPM -> throttled to cache
-        mock_now_ms = 265000; gScanning = 0;
+        mock_now_ms = 265000;
         memset(&gAir, 0, sizeof gAir);
         assert(scan(sr) == 0 && scan_calls == sc0 + 2); // 65 s >= 60 s -> on-air scan allowed
         sent.clear(); on_scan_done(0); on_scan_cache_updated();
-        assert(sent.size() == 1 && sent[0].code == kEvScanDone && !gScanning && !gAir.every_ms);
+        assert(sent.size() == 1 && sent[0].code == kEvScanDone && gScan.phase == ScanPhase::Idle && !gAir.every_ms);
         assert(gLastPsScanMs == 200000); // failed scans cannot start a new throttle interval
         scan_error = -1;
-        assert(scan(sr) == ENETDOWN && !gScanning && !gScanPending.active && gLastPsScanMs == 200000);
+        assert(scan(sr) == ENETDOWN && gScan.phase == ScanPhase::Idle && gLastPsScanMs == 200000);
         scan_error = 0;
-        assert(scan(sr) == 0 && gScanPending.active && gScanning);
-        assert(abort_scan() == 0); on_scan_done(1); on_scan_cache_updated();
+        assert(scan(sr) == 0 && gScan.phase == ScanPhase::Radio);
+        assert(abort_scan() == 0 && gScan.phase == ScanPhase::Aborted && scan(sr) == EBUSY);
+        on_scan_done(1); on_scan_cache_updated();
         assert(gLastPsScanMs == 200000 && !gAir.every_ms && sent.size() == 2);
-        assert(scan(sr) == 0 && gScanPending.active && gScanning);
-        scan_error = -1;
-        assert(scan(sr) == ENETDOWN && gScanning && gScanPending.active); // another caller's scan is still running
-        scan_error = 0;
+        assert(scan(sr) == 0 && gScan.phase == ScanPhase::Radio);
+        const unsigned running = scan_calls;
+        assert(scan(sr) == 0 && scan_calls == running && gScan.phase == ScanPhase::Radio);
         sent.clear(); on_scan_done(1); on_scan_cache_updated(); on_scan_cache_updated();
         assert(sent.size() == 2 && sent[0].code == kEvScanDone && sent[1].code == kEvScanCacheUpdated);
         assert(gAir.every_ms == 265000 && gLastPsScanMs == 265000);
-        assert(scan(sr) == 0 && !gScanPending.active); // cached response outstanding
+        assert(scan(sr) == 0 && gScan.ticket); // cached response outstanding
         mock_now_ms += 65000;
-        assert(scan(sr) == 0 && gScanning && gScanPending.active);
+        assert(scan(sr) == 0 && gScan.phase == ScanPhase::Radio);
         sent.clear(); cached_scan_done(nullptr, scheduled);
-        assert(gScanning && gScanPending.active && sent.empty());
+        assert(gScan.phase == ScanPhase::Radio && sent.empty());
         on_scan_done(1); on_scan_cache_updated();
-        assert(gAir.every_ms == mock_now_ms && sent.size() == 2 && !gScanning);
+        assert(gAir.every_ms == mock_now_ms && sent.size() == 2 && gScan.phase == ScanPhase::Idle);
         mock_now_ms += 65000;
-        assert(scan(sr) == 0 && gScanPending.active);
+        assert(scan(sr) == 0 && gScan.phase == ScanPhase::Radio);
         post_link_down(true, 0); sent.clear();
+        assert(gScan.phase == ScanPhase::Draining && scan(sr) == EBUSY);
         on_scan_done(1); on_scan_cache_updated();
-        assert(!gAir.every_ms && !gLastPsScanMs && sent.size() == 1);
+        assert(!gAir.every_ms && !gLastPsScanMs && sent.empty() && gScan.phase == ScanPhase::Idle);
         gLinkUpMs = mock_now_ms; sent.clear();
         const unsigned timer0 = timers;
         assert(scan(sr) == 0 && scan(sr) == 0 && timers == timer0 + 1);
@@ -444,7 +577,7 @@ int main() {
         post_link_down(true, 0); sent.clear();
         cached_scan_done(nullptr, late);
         assert(sent.empty());
-        assert(scan(sr) == 0 && !gScanning);
+        assert(scan(sr) == 0 && gScan.phase == ScanPhase::Idle);
         cached_scan_done(nullptr, late); // an older response cannot consume a newer request
         assert(sent.empty());
         cached_scan_done(nullptr, scheduled); cached_scan_done(nullptr, scheduled);
@@ -454,22 +587,206 @@ int main() {
         cached_scan_done(nullptr, scheduled); assert(sent.empty());
         mock_now_ms += 65000; gLastPsScanMs = mock_now_ms - 5000;
         scan_wire[16] = 4; memcpy(scan_wire + 20, "test", 4);
-        assert(scan(sr) == 0 && gScanning && !gScanPending.wildcard);
+        assert(scan(sr) == 0 && gScan.phase == ScanPhase::Radio && gScan.length == 4);
         on_scan_done(1); on_scan_cache_updated();
         assert(!gAir.every_ms && gLastPsScanMs == mock_now_ms - 5000 && sent.size() == 2);
-        scan_wire[16] = 33; assert(scan(sr) == EINVAL && !gScanning);
+        scan_wire[16] = 33; assert(scan(sr) == EINVAL && gScan.phase == ScanPhase::Idle);
         memset(scan_wire, 0, sizeof scan_wire);
+
+        uint8_t directed_wire[128]{};
+        directed_wire[16] = 4; memcpy(directed_wire + 20, "test", 4);
+        apple80211req directed = {sizeof directed_wire, reinterpret_cast<user_addr_t>(directed_wire)};
+        // Pause inside the real event path after the final ticket and power checks.
+        // Another thread must never be able to start a radio scan behind this event.
+        sent.clear();
+        assert(scan(sr) == 0 && gScan.ticket);
+        late = scheduled;
+        unsigned attempts = 0;
+        before_post = [&]() {
+            ++attempts;
+            const unsigned submitted = scan_calls;
+            std::thread contender([&]() {
+                assert(scan(directed) == EBUSY && scan(sr) == EBUSY);
+                assert(scan_calls == submitted && gScan.phase == ScanPhase::Posting);
+            });
+            contender.join();
+        };
+        cached_scan_done(nullptr, late);
+        assert(attempts == 1 && sent.size() == 1 && sent[0].code == kEvScanDone);
+        sent.clear();
+        assert(scan(directed) == 0 && gScan.phase == ScanPhase::Radio);
+        cached_scan_done(nullptr, late); assert(sent.empty());
+        on_scan_done(1); on_scan_done(1);
+        assert(attempts == 2 && sent.size() == 1 && sent[0].code == kEvScanDone);
+        before_post = nullptr;
+        on_scan_cache_updated(); on_scan_cache_updated();
+        assert(sent.size() == 2 && sent[1].code == kEvScanCacheUpdated);
+
+        // Reentry can cancel work or clear the cache without releasing the
+        // reservation for the event already being delivered.
+        sent.clear();
+        assert(scan(sr) == 0 && gScan.ticket);
+        before_post = [&]() {
+            assert(abort_scan() == 0 && clear_cache() == 0 && scan(directed) == EBUSY);
+        };
+        fail_event = kEvScanDone;
+        cached_scan_done(nullptr, scheduled);
+        assert(sent.empty() && gScan.phase == ScanPhase::Idle && !gScan.ticket);
+        before_post = nullptr;
+        assert(scan(directed) == 0); on_scan_done(1); on_scan_cache_updated();
+        assert(sent.empty() && gScan.phase == ScanPhase::Idle);
+        fail_event = 0;
+
+        // Concurrent submission of another request cannot steal a pending
+        // timer or release its caller's reservation. A failed radio request
+        // still owes the original cached caller exactly one completion.
+        gLastPsScanMs = mock_now_ms;
+        on_arm = [&]() { assert(scan(directed) == EBUSY && scan(sr) == EBUSY); };
+        assert(scan(sr) == 0 && gScan.ticket);
+        on_arm = nullptr;
+        late = scheduled;
+        scan_error = -1;
+        on_submit = [&]() {
+            assert(scan(directed) == EBUSY && scan(sr) == EBUSY);
+            cached_scan_done(nullptr, late);
+            assert(sent.empty());
+        };
+        assert(scan(directed) == ENETDOWN && !gScan.ticket && gScan.phase == ScanPhase::Idle);
+        on_submit = nullptr; scan_error = 0;
+        cached_scan_done(nullptr, late);
+        assert(sent.size() == 1 && sent[0].code == kEvScanDone);
+        sent.clear();
+        on_submit = [&]() {
+            on_scan_done(1); on_scan_cache_updated();
+            assert(scan(directed) == EBUSY);
+        };
+        assert(scan(directed) == 0 && gScan.phase == ScanPhase::Idle && sent.size() == 2);
+        on_submit = nullptr; sent.clear();
+
+        // Matching names and covered channels share one station submission.
+        // A different target must retry rather than receive the first scan's event.
+        directed_wire[0x44] = 2;
+        directed_wire[0x4c] = 1; directed_wire[0x50] = SHENG_WIFI_CHANNEL_2GHZ;
+        directed_wire[0x58] = 6; directed_wire[0x5c] = SHENG_WIFI_CHANNEL_2GHZ;
+        const unsigned before_merge = scan_calls;
+        assert(scan(directed) == 0 && gScan.count == 2 && gScan.mhz[1] == 2437);
+        directed_wire[0x44] = 1;
+        assert(scan(directed) == 0 && scan(sr) == 0);
+        directed_wire[0x4c] = 11; assert(scan(directed) == EBUSY);
+        directed_wire[0x4c] = 1;
+        directed_wire[20] = 'X'; assert(scan(directed) == EBUSY);
+        directed_wire[20] = 't';
+        directed_wire[0x44] = 0; assert(scan(directed) == EBUSY);
+        assert(scan_calls == before_merge + 1);
+        on_scan_done(1); on_scan_cache_updated();
+        assert(sent.size() == 2 && !gAir.every_ms);
+        sent.clear();
+        scan_wire[0x34] = kScanTypeCached;
+        assert(scan(sr) == 0 && !gScan.ticket && scan_calls == before_merge + 1);
+        scan_wire[0x34] = 0;
+        assert(scan(sr) == 0 && gScan.ticket && clear_cache() == 0);
+        cached_scan_done(nullptr, scheduled); assert(sent.empty() && !gLastPsScanMs);
+
+        // Power off invalidates queued timers even when the test join
+        // suppresses disconnect_user. Drain an old station completion after
+        // power on without consuming or refreshing a new scan.
+        gLastPsScanMs = mock_now_ms; gKeepJoin = true;
+        assert(scan(sr) == 0 && gScan.ticket);
+        late = scheduled;
+        off[2] = 0; assert(power(pr) == 0 && scan(directed) == ENETDOWN);
+        off[2] = 1; assert(power(pr) == 0);
+        sent.clear(); cached_scan_done(nullptr, late); assert(sent.empty());
+        gLinkUpMs = mock_now_ms - 60000;
+        assert(scan(directed) == 0);
+        off[2] = 0; assert(power(pr) == 0);
+        off[2] = 1; assert(power(pr) == 0);
+        sent.clear();
+        assert(scan(directed) == EBUSY && gScan.phase == ScanPhase::Draining);
+        on_scan_done(1); on_scan_cache_updated();
+        assert(sent.empty() && gScan.phase == ScanPhase::Idle && !gLastPsScanMs);
+        assert(scan(sr) == 0 && gScan.ticket);
+        late = scheduled;
+        sheng_wifi_sleep_off_enabled = 1;
+        sheng_wifi_sleep_radio(1); assert(powered() && scan(sr) == ENETDOWN);
+        sheng_wifi_sleep_radio(0); cached_scan_done(nullptr, late); assert(sent.empty());
+        gKeepJoin = false;
+        assert(scan(sr) == 0 && gScan.ticket);
+        late = scheduled; on_scan_done(1); // unsolicited station completion
+        assert(sent.empty() && gScan.ticket);
+        cached_scan_done(nullptr, late);
+        assert(sent.size() == 1 && sent[0].code == kEvScanDone && !gScan.ticket && !gScan.issuing);
+
+        // A connected scan remains UP while scan_done is pending. Reaching
+        // the deadline during that station step cannot let B consume A's event.
+        physical.state = NW_STA_UP; mock_bss_count = 1;
+        clear_cache(); gLinkUpMs = mock_now_ms - 60000; sent.clear();
+        directed_wire[20] = 'A';
+        assert(scan(directed) == 0 && gScan.phase == ScanPhase::Radio);
+        mock_awake_ms += 21000; mock_now_ms += 21000;
+        completed_step_ms = mock_awake_ms - 1;
+        directed_wire[20] = 'B';
+        assert(scan(directed) == EBUSY && sent.empty());
+        on_scan_done(0);
+        completed_step_ms = mock_awake_ms;
+        assert(sent.size() == 1 && scan(directed) == 0 && gScan.phase == ScanPhase::Radio);
+        on_scan_done(1);
+        assert(sent.size() == 2 && gScan.phase == ScanPhase::Idle);
+
+        // Software timeout while cfg80211 still owns the scan. A second
+        // completion must be consumed before another scan can be accepted.
+        sent.clear(); clear_cache(); directed_wire[20] = 'A';
+        assert(scan(directed) == 0);
+        hardware_scanning = true;
+        mock_awake_ms += 20000; mock_now_ms += 20000;
+        on_scan_done(0); sheng_wifi_drain_step();
+        directed_wire[20] = 'B';
+        assert(sent.size() == 1 && scan(directed) == EBUSY);
+        mock_awake_ms += 2000; completed_step_ms = mock_awake_ms;
+        sheng_wifi_drain_step();
+        assert(scan(directed) == EBUSY);
+        hardware_scanning = false;
+        on_scan_done(1); on_scan_cache_updated();
+        assert(scan(directed) == EBUSY && sent.size() == 1);
+        sheng_wifi_drain_step();
+        assert(scan(directed) == 0);
+        on_scan_done(1);
+        assert(sent.size() == 2 && gScan.phase == ScanPhase::Idle);
+
+        // Missing callbacks must not strand the board. Sleep is not part of
+        // the worker deadline. Neither teardown nor a live scan can be bypassed.
+        sent.clear();
+        physical.state = NW_STA_IDLE; mock_bss_count = 0;
+        assert(scan(sr) == 0); post_link_down(true, 0); sent.clear();
+        mock_now_ms += 60000; mock_awake_ms += 20999;
+        assert(scan(sr) == EBUSY && gScan.phase == ScanPhase::Draining);
+        ++mock_awake_ms;
+        assert(scan(sr) == EBUSY); // overdue, but the station worker has not drained
+        completed_step_ms = mock_awake_ms;
+        disconnect_queued = true; assert(scan(sr) == EBUSY);
+        disconnect_queued = false;
+        physical.state = NW_STA_SCANNING; assert(scan(sr) == EBUSY);
+        physical.state = NW_STA_IDLE; assert(scan(sr) == 0 && gScan.phase == ScanPhase::Radio);
+        assert(abort_scan() == 0); mock_awake_ms += 21000; completed_step_ms = mock_awake_ms;
+        assert(scan(sr) == 0 && gScan.phase == ScanPhase::Radio && sent.empty());
+        mock_awake_ms += 21000; completed_step_ms = mock_awake_ms;
+        const unsigned lost = scan_calls;
+        assert(scan(sr) == 0 && scan_calls == lost + 1 && sent.empty());
+        on_scan_done(1); assert(sent.size() == 1 && gScan.phase == ScanPhase::Idle);
         mock_bss_count = 0; sheng_power_mode = SHENG_PM_AUTO;
     }
+    puts("PASS: scan event interleaving, reentry, coalescing, stale tickets, abort, link down, power, sleep and delivery failures");
     puts("PASS: wire layouts, credentials, real duplicate/switch joins, pending result, full async success/failure events, unauthorized callback rejection, idempotent power, teardown drain, power save and Apple80211 status IOCTLs");
 }
 '''
-unit = prefix + '#include <initializer_list>\n' + events + types + link_type + assertions + decoder + ps_helper + notifications + callbacks + power + power_get + scan + auth + ps_set + ps_get + vif_set + cleanup_set + channels_info_get + dhcp_allow_get + conn_id_get + join + fixtures
+unit = prefix + '#include <initializer_list>\n' + events + types + link_type + assertions + state + decoder + notifications + callbacks + startup + ps_helper + power + power_get + scan + auth + ps_set + ps_get + vif_set + cleanup_set + channels_info_get + dhcp_allow_get + conn_id_get + join + fixtures
 (out / 'test.cpp').write_text(unit)
-subprocess.run(['clang++', '-std=c++17', '-Wall', '-Wextra', '-Werror', '-O1', '-g',
-                '-fsanitize=address,undefined', '-I', str(root / 'drivers/Ath12kWifi/include'), '-I', str(root / 'package'),
-                str(out / 'test.cpp'), '-o', str(out / 'test')], check=True)
-subprocess.run([str(out / 'test')], check=True)
+for ethernet in (0, 1):
+    print(f'SHENG_WIFI_ETHERNET={ethernet}', flush=True)
+    subprocess.run(['clang++', '-std=c++17', '-Wall', '-Wextra', '-Werror', '-O1', '-g', '-pthread',
+                    '-fsanitize=address,undefined', '-fno-sanitize-recover=all', f'-DSHENG_WIFI_ETHERNET={ethernet}',
+                    '-I', str(root / 'drivers/Ath12kWifi/include'), '-I', str(root / 'package'),
+                    str(out / 'test.cpp'), '-o', str(out / 'test')], check=True)
+    subprocess.run([str(out / 'test')], check=True, timeout=30)
 (out / 'report.json').write_text(json.dumps({
     'passed': True, 'source_sha256': hashlib.sha256(source.encode()).hexdigest(),
     'copyin_and_station_substituted': True, 'hardware_verified': False,
