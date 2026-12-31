@@ -1,6 +1,8 @@
 # UniXNU sheng
 
-[English](README.md)
+[English](README.md) · [8 GB 维护分支](FORK.md) · [变更记录](CHANGELOG.md)
+
+> **已安装单 macOS 的 8 GB 平板请先读 [FORK.md](FORK.md)。** 下文保留上游通用说明。维护版只选 Boot，跳过首次安装、初始化和其他机型的步骤。
 
 属于 [UniXNU](https://github.com/UniXNU/UniXNU)。小米平板 6S Pro 12.4 (`sheng`, SM8550)，基于 [UniXNU-sm8550-common](https://github.com/UniXNU/UniXNU-sm8550-common)。
 
