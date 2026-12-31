@@ -13,14 +13,27 @@ pmset -g batt | awk 'NR==1 {print} NR==2 && match($0, /[0-9]+%/) {
   else state="unknown"
   print pct, state
 }'
-sysctl -n kern.unixnu_charger_diag 2>/dev/null | awk '
-  /^(battery:|battery-raw:|charger:)/ {
-    printf "%s", $1
-    for (i=2; i<=NF; ++i)
-      if ($i ~ /^(pct|cap|g1|g2|ma|mv|usb|on|type|adap|real|icl|ct|lvl|fcc|w|temp|cur|valid)=[0-9a-f\/-]+$/) printf " %s", $i
-    print ""
-  }'
-printf 'charge_limit='
+# The "auth" field is a packed integer in ShengBattery.cpp, not a credential.
+# Use arithmetic for compatibility with the system awk in macOS.
+charge_summary() {
+  awk '
+    /^(battery:|battery-raw:|charger:|charger-thermal:)/ {
+      printf "%s", $1
+      for (i=2; i<=NF; ++i) {
+        if ($i ~ /^(pct|cap|g1|g2|ma|mv|usb|on|type|adap|real|icl|ct|lvl|fcc|w|temp|cur|valid|v|chg|fault|ticks)=[0-9a-f\/-]+$/)
+          printf " %s", $i
+        if ($1 == "charger:" && $i ~ /^auth=[[:xdigit:]]+$/ && length($i) <= 13) {
+          flags=0
+          for (k=6; k<=length($i); ++k)
+            flags=flags*16+index("0123456789abcdef",tolower(substr($i,k,1)))-1
+          printf " target_pct=%d smart_active=%d limit_fault=%d", int(flags/65536)%256, int(flags/16777216)%2, int(flags/33554432)%2
+        }
+      }
+      print ""
+    }'
+}
+sysctl -n kern.unixnu_charger_diag 2>/dev/null | charge_summary
+printf 'user_charge_limit='
 sysctl -n kern.unixnu_charge_limit 2>/dev/null || echo 'unavailable'
 sysctl -n kern.unixnu_aks_diag 2>/dev/null | awk 'NR==1 {
   printf "aks:"

@@ -2512,6 +2512,11 @@ next_action = ["Add captured host or device evidence when repeating a checkpoint
 
 [[area.evidence]]
 kind = "source"
+reference = "scripts/check-maintenance-sample.py"
+result = "The read-only summary decodes the active limit, controller suspension and failure bits in native_charger_stats[13]. The shell fixture exercises active and inactive limits, invalid input, and field filtering. A thermal sample alone does not establish the trigger."
+
+[[area.evidence]]
+kind = "source"
 reference = "scripts/maintenance-sample.sh"
 result = "Read-only sampling on macOS 27.3 records power status, selected charger fields, key store counters, wake and backlight counters, and 15 WindowServer CPU observations after the initial sample. No account names or device identifiers are reported."
 

@@ -87,3 +87,11 @@ python3 scripts/maintenance-boot.py verify ../artifacts/source-candidate/boot-8g
 5. 分开记录到达桌面、触控与存储、冷启动、Wi-Fi、蓝牙键盘、插拔充电、合盖再开盖、电源键唤醒、已有 Apple 账户和 WindowServer CPU。临时启动不代表冷启通过。A/B 成功标记仍待修复，避免用反复重启做压力测试。
 6. 在平板 macOS 终端运行 `bash scripts/maintenance-sample.sh`。它只读取摘要，测量 CPU 时丢弃首个采样，再采 15 次。记录空闲或交互场景、供电方式和时间。屏幕熄灭与系统进入睡眠分别看背光和 sleep 计数。只在本地保留原始诊断。
 7. 此流程止于临时验证。将来写入需要重新完成预检、通过真机清单、保存已验证的回退镜像并确认写入范围。不能把临时启动成功当作写入授权。
+
+### 判断充电状态
+
+`battery: ma` 是电池净电流，正值表示电量流入。先看 `charger: on` 和 `battery: usb`，再看电池净电流。插上电源后仍有净放电可能是输入不足。`w` 是适配器报告的能力，不能当作实测功率。
+
+`user_charge_limit` 是用户设置。`target_pct` 是驱动生效目标，`smart_active=1` 表示驱动报告暂停充电，`limit_fault` 记录限充控制故障。用户上限为 0 而目标为 60 且暂停生效时，可对照 [温控策略](package/ThermalPolicy.h) 的自动旁路逻辑。这里的 60 是策略目标，不是当前电量。冷却后再次采样，比较 `charger-thermal: v`（估算表面温度，毫摄氏度）、限充状态和净电流。单次读数无法还原触发温度，不要关闭保护做验证。
+
+在有 Bash 和 awk 的主机上运行 `python3 scripts/check-maintenance-sample.py`，可离线验证充电标志解码和输出字段过滤。
