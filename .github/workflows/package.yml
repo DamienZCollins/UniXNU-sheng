@@ -166,45 +166,55 @@ jobs:
       - name: Run maintenance checks
         working-directory: device
         run: |
-          python3 scripts/check-aks-diag-export-host.py
-          python3 scripts/check-battery-host.py
-          python3 scripts/check-charge-thermal-host.py
-          python3 scripts/check-thermal-level-host.py
-          python3 scripts/check-thermal-policy-host.py
-          python3 scripts/check-cpufreq-snapshot-host.py
-          python3 scripts/check-gpu-dcvs-policy-host.py
-          python3 scripts/check-sheng-slot-observer-host.py
-          python3 scripts/check-power-policy-host.py
-          python3 scripts/check-maintenance-sample.py
-          python3 scripts/check-sheng-frame-timing.py
-          python3 scripts/check-wifi-association.py
-          python3 scripts/check-wifi-control.py
-          python3 scripts/check-wifi-join-scan-host.py
-          python3 scripts/check-wifi-log-export-host.py
-          python3 scripts/check-wifi-worker-host.py
-          python3 scripts/check-wifi-eap-host.py
-          python3 scripts/check-wifi-awdl-resume-host.py
-          python3 scripts/check-bluetooth-coex-host.py
-          python3 scripts/check-pmic-queue-host.py
-          python3 scripts/check-panel-rate-host.py
-          python3 scripts/check-sheng-dp-host.py
-          python3 scripts/check-sheng-rotation-host.py
-          python3 scripts/check-sheng-pen-host.py
-          python3 scripts/check-sheng-pen-service-host.py
-          python3 scripts/check-sheng-usb-host.py
-          python3 scripts/check-sheng-sleep-host.py --armcpu ../UniXNU/drivers/ArmCpu
-          python3 scripts/check-sheng-telemetry-host.py
-          python3 scripts/check-sheng-torch-host.py
-          python3 scripts/check-sheng-camera-host.py
-          python3 scripts/check-qcom-iris-encoder-optin.py
-          python3 scripts/check-maintenance-diag.py
-          python3 scripts/check-charger-auth-host.py
-          python3 scripts/check-sheng-sleep-callbacks-host.py
-          python3 scripts/check-audio-enhancement-host.py
-          python3 scripts/check-audio-lifecycle-host.py
-          python3 scripts/check-audio-mic-host.py
-          python3 scripts/check-audio-client-host.py
-          python3 scripts/check-audio-command-host.py
+          # Report every failing host check in one run. Never start the
+          # maintenance build unless all individual checks returned zero.
+          failed=0
+          run_host_check() {
+            if ! python3 "$@"; then
+              echo "::error::Host check failed in $1"
+              failed=1
+            fi
+          }
+          run_host_check scripts/check-aks-diag-export-host.py
+          run_host_check scripts/check-battery-host.py
+          run_host_check scripts/check-charge-thermal-host.py
+          run_host_check scripts/check-thermal-level-host.py
+          run_host_check scripts/check-thermal-policy-host.py
+          run_host_check scripts/check-cpufreq-snapshot-host.py
+          run_host_check scripts/check-gpu-dcvs-policy-host.py
+          run_host_check scripts/check-sheng-slot-observer-host.py
+          run_host_check scripts/check-power-policy-host.py
+          run_host_check scripts/check-maintenance-sample.py
+          run_host_check scripts/check-sheng-frame-timing.py
+          run_host_check scripts/check-wifi-association.py
+          run_host_check scripts/check-wifi-control.py
+          run_host_check scripts/check-wifi-join-scan-host.py
+          run_host_check scripts/check-wifi-log-export-host.py
+          run_host_check scripts/check-wifi-worker-host.py
+          run_host_check scripts/check-wifi-eap-host.py
+          run_host_check scripts/check-wifi-awdl-resume-host.py
+          run_host_check scripts/check-bluetooth-coex-host.py
+          run_host_check scripts/check-pmic-queue-host.py
+          run_host_check scripts/check-panel-rate-host.py
+          run_host_check scripts/check-sheng-dp-host.py
+          run_host_check scripts/check-sheng-rotation-host.py
+          run_host_check scripts/check-sheng-pen-host.py
+          run_host_check scripts/check-sheng-pen-service-host.py
+          run_host_check scripts/check-sheng-usb-host.py
+          run_host_check scripts/check-sheng-sleep-host.py --armcpu ../UniXNU/drivers/ArmCpu
+          run_host_check scripts/check-sheng-telemetry-host.py
+          run_host_check scripts/check-sheng-torch-host.py
+          run_host_check scripts/check-sheng-camera-host.py
+          run_host_check scripts/check-qcom-iris-encoder-optin.py
+          run_host_check scripts/check-maintenance-diag.py
+          run_host_check scripts/check-charger-auth-host.py
+          run_host_check scripts/check-sheng-sleep-callbacks-host.py
+          run_host_check scripts/check-audio-enhancement-host.py
+          run_host_check scripts/check-audio-lifecycle-host.py
+          run_host_check scripts/check-audio-mic-host.py
+          run_host_check scripts/check-audio-client-host.py
+          run_host_check scripts/check-audio-command-host.py
+          exit "$failed"
       - name: Build and verify sheng macOS 27.3 16K 8 GiB
         env:
           GITHUB_TOKEN: ${{ github.token }}

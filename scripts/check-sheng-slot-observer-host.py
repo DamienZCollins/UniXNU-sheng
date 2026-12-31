@@ -145,6 +145,30 @@ def mocks(tmp):
         path.write_text(body)
 
 
+def darwin_optional_provider(tmp, cc, mode):
+    """Give ld a provider for weak imports while keeping it absent at runtime."""
+    # Mach-O needs a link-time dylib even when the optional provider is
+    # deliberately absent. The install name points to a missing sibling.
+    # A mistakenly loaded fixture must fail the test, never return ENOTSUP.
+    if mode == 'ABSENT_OBSERVER':
+        functions = 'int sheng_slot_status(char *s, size_t n) { abort(); }'
+    elif mode == 'ABSENT_UFS':
+        functions = '''
+int native_ufs_query_desc(uint8_t a, uint8_t b, void *p, uint32_t n, uint32_t *out) { abort(); }
+int native_ufs_part_read(uint32_t u, uint64_t lba, uint32_t n, void *p) { abort(); }
+'''
+    else:
+        return []
+    missing = tmp / (mode + '-absent.dylib')
+    library = tmp / (mode + '-link-only.dylib')
+    source = '#include <stdint.h>\n#include <stdlib.h>\n' + functions
+    subprocess.run([cc, '-dynamiclib', '-x', 'c', '-', '-o', library,
+                    '-install_name', '@loader_path/' + missing.name],
+                   input=source.encode('ascii'), check=True)
+    assert not missing.exists()
+    return ['-Xlinker', '-weak_library', '-Xlinker', library]
+
+
 def main():
     source = PACKAGE / 'ShengSlotObserver.c'
     with tempfile.TemporaryDirectory() as directory:
@@ -163,6 +187,8 @@ def main():
                 cmd.append(source)
             if mode == 'SHENG_SLOT_DISABLED':
                 cmd.append('-DABSENT_OBSERVER')
+            if sys.platform == 'darwin':
+                cmd += darwin_optional_provider(tmp, common[0], mode)
             subprocess.run(cmd, check=True)
             vectors = image(alter=other_disk) + b''.join(cases()) if mode == 'PRESENT' else b''
             subprocess.run([exe], check=True, input=vectors, timeout=30)
