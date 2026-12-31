@@ -111,25 +111,28 @@ def snapshot(path, bound=False):
     return values
 
 
-def getvars(serial):
+def getvars(serial, *, executable=None):
     """Read exactly the binding fields, then check that the active slot is stable."""
     device_tag(serial)
     rows = []
     for key in (*fastboot.NAMES, *EXTRA, 'current-slot'):
-        request = ['fastboot.exe' if os.name=='nt' else 'fastboot','-s',serial,'getvar',key]
+        request = [executable or ('fastboot.exe' if os.name=='nt' else 'fastboot'),'-s',serial,'getvar',key]
         result = subprocess.run(request,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT,timeout=10,encoding='utf-8',errors='strict')
         lines = [line.strip().removeprefix('(bootloader)').lstrip() for line in result.stdout.splitlines()]
-        need(result.returncode==0 and not any(fastboot.FAILURE.match(line) for line in lines), 'Fastboot query failed')
-        need(not any(fastboot.SLOT_ROW.match(line) and not fastboot.ROW.fullmatch(line) for line in lines),
-             'Ambiguous fastboot slot fields')
+        need(result.returncode==0, 'Fastboot query failed')
+        for line in lines:
+            need(not line or fastboot.ROW.fullmatch(line) or
+                 re.fullmatch(r'Finished\. Total time: [0-9]+(?:\.[0-9]+)?s',line) or
+                 re.fullmatch(r'OKAY(?:\s+\[\s*[0-9]+(?:\.[0-9]+)?s\])?',line),
+                 'Ambiguous fastboot response')
         fields = [line for line in lines if fastboot.ROW.fullmatch(line)]
         need(len(fields)==1 and fastboot.ROW.fullmatch(fields[0])[1]==key, 'Unexpected fastboot response')
         rows.append(fields[0])
     last = rows.pop()
     values, extra = fastboot.parse_snapshot(rows,boot_bytes=BOOT_BYTES)
     fastboot.validate(values)
-    need(set(extra)==set(EXTRA) and extra['serialno'].lower()==serial.lower() and
+    need(set(extra)==set(EXTRA) and extra['serialno']==serial and
          fastboot.ROW.fullmatch(last)[2]==values['current-slot'], 'Device or active slot changed')
     return ('\n'.join(rows)+'\n').encode('ascii'),values
 

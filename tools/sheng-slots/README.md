@@ -3,7 +3,8 @@
 The maintenance profile is macOS 27.3 (26C5035r), 8 GiB RAM, 16 KiB CPU pages and the
 unmodified 256 GB userdata geometry. The macOS observer and the
 `slots.py` tools are read-only on the device. `repair.py` contains an
-explicitly gated one-time Linux repair. It has no automatic success service.
+explicitly gated one-time Linux repair. The separate `rearm.py` is only for
+the dual-exhaustion case. There is no automatic success service.
 The offline model and captured backups are metadata records. Never flash
 these files. Keep all captures outside the checkout on private storage.
 Use Python 3.11 or later from the device repository.
@@ -270,6 +271,56 @@ It never unmarks a complete success or attempts arbitrary disk repair.
 Any saved readback closes that transaction. A further attempt requires new
 evidence and backups. An unrecoverable controller failure, different payload
 or unrelated damaged sector needs independent recovery.
+
+## Separate emergency case after both slots are exhausted
+
+The Linux success marker deliberately refuses an exhausted or unbootable
+slot. The [same-model report](https://github.com/UniXNU/UniXNU-sheng/issues/379)
+also describes a later failure with both counters at zero and both slots
+flagged unbootable. The standard [bootloader set-active operation](https://source.android.com/docs/core/architecture/bootloader/updating)
+can restore attempts. It clears the unbootable and success flags. It cannot
+confirm that a system has booted successfully or that the installed
+payload is healthy.
+
+The separate [rearm tool](rearm.py) defaults to an offline plan. It is for
+a tablet already in bootloader fastboot. It requires a full current
+snapshot and a prior independent record of the **same** confirmed fixed
+installation. Both slots must report zero attempts, unbootable yes and
+successful no. Any usable alternative, missing field, different selected
+slot or different identity stops the plan. Use a known trusted original
+archive or a verified standard schema 2 package. Do not make a new fixed
+boot assertion from the failed bootloader session.
+
+```sh
+python3 -B tools/sheng-slots/rearm.py --snapshot "$PRIVATE/exhausted.txt" \
+  --desktop "$PRIVATE/desktop.sheng-slot.json" --expected-commit "$COMMIT" \
+  --expected-sha256 "$BOOT_SHA" --manifest "$PRIVATE/boot-8gb.json"
+```
+
+For the matching original, use the pinned `--original-archive` input in
+place of the manifest. Source-package verification needs the maintenance
+reader dependencies. A plan never runs fastboot. Fastboot getvar cannot
+verify that bytes on the tablet are unchanged. If the installed image,
+boot chain or layout has changed, do not proceed.
+
+The optional physical action requires a separate authorization. It needs
+`--apply`, an explicit `--serial`, an unused private `--attempt` receipt,
+an explicit `--unchanged` statement and the matching confirmation from
+`--help`. The trusted workstation must have Android platform-tools on PATH.
+The tool repeats all named observations, persists an attempt receipt and
+a fixed marker beside the snapshot, checks
+once more and sends at most one `set_active` for the already selected slot.
+It does not request a flash, erase, reboot or switch to the other slot.
+The bootloader owns side effects on other firmware metadata. The tool checks
+all reported fields again and rejects any unexpected change. The readback
+file contains a private serial number. A changed receipt filename cannot
+reuse a marked snapshot in the same directory. This is local bookkeeping,
+not a cross-machine lock. Exit 3 means the outcome is uncertain.
+Do not retry a timed-out command blindly. A restored retry budget still
+needs a successful fixed-boot validation and a later success acknowledgement.
+
+No physical command has been issued during development. The synthetic
+tests intercept every transport call, including negative and timeout cases.
 
 ## Physical validation still required
 

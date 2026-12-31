@@ -37,6 +37,7 @@ sheng-8gb*.age
 boot_a.full
 boot_b.full
 *.sheng-slot.json
+*.sheng-slot.json.readback
 tools/sheng-power/dist/
 *.dbr
 *.macho

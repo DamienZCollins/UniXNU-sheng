@@ -5,7 +5,7 @@
 Never enumerate, open or write a device. No fastboot, qbootctl or system
 management command runs. All process and block inputs use fixtures.
 """
-from contextlib import nullcontext, redirect_stdout
+from contextlib import nullcontext, redirect_stdout, redirect_stderr
 from io import StringIO
 import importlib.util
 from pathlib import Path
@@ -21,6 +21,7 @@ spec=importlib.util.spec_from_file_location('fixtures',Path(__file__).with_name(
 fixtures=importlib.util.module_from_spec(spec)
 spec.loader.exec_module(fixtures)
 import repair
+import rearm
 import slot_transaction as tx
 gpt,linux,slots = fixtures.gpt, fixtures.linux, fixtures.slots
 N,B = fixtures.BLOCKS,fixtures.B
@@ -298,23 +299,142 @@ class Evidence(TestCase):
             self.assertEqual(len(command),5)
             self.assertIs(options['stdin'],slots.subprocess.DEVNULL)
             key=command[-1]
-            return SimpleNamespace(returncode=0,stdout=f'(bootloader) {key}: {fields[key]}\nFinished.\n')
+            return SimpleNamespace(returncode=0,stdout=f'(bootloader) {key}: {fields[key]}\nFinished. Total time: 0.002s\n')
         with patch.object(slots.subprocess,'run',side_effect=fake) as cli:
             raw,values=slots.getvars(fixtures.SERIAL)
             self.assertEqual(cli.call_count,16)
             self.assertEqual(len(raw.splitlines()),15)
             self.assertEqual(values['current-slot'],'a')
-            fields['serialno']='other'
-            with self.assertRaises(ValueError):
-                slots.getvars(fixtures.SERIAL)
+            for name in ('other',fixtures.SERIAL.lower()):
+                fields['serialno']=name
+                with self.assertRaises(ValueError):
+                    slots.getvars(fixtures.SERIAL)
         fields['serialno']=fixtures.SERIAL
         def mixed(command,**options):
             result=fake(command,**options)
             if command[-1]=='slot-count':
-                result.stdout+='(bootloader) slot-successful:c: yes\n'
+                result.stdout+='(bootloader) '+extra+'\n'
             return result
-        with patch.object(slots.subprocess,'run',side_effect=mixed),self.assertRaises(ValueError):
-            slots.getvars(fixtures.SERIAL)
+        for extra in ('slot-successful:c: yes','unexpected FAILED (remote: bad)','SERIALNO: OTHER',
+                      'is-userspace: yes','UNLOCKED: no','fastboot: error: transport'):
+            with patch.object(slots.subprocess,'run',side_effect=mixed),self.assertRaises(ValueError):
+                slots.getvars(fixtures.SERIAL)
+
+    def rearm_args(self):
+        args=self.args()
+        args.original_archive=self.folder/'pinned.zip'
+        args.original_archive.write_bytes(b'synthetic')
+        self.enterContext(patch.object(slots.boot,'OLD_ARCHIVE',slots.digest(b'synthetic')))
+        args.original_2a3fb9c=True
+        args.expected_sha256=slots.boot.OLD_IMAGE
+        args.expected_commit=slots.boot.OLD_COMMIT
+        self.save('desktop',dict(self.record,sheng_build='legacy-2a3fb9c',
+                                   image_sha256=slots.boot.OLD_IMAGE,original_archive_sha256=slots.boot.OLD_ARCHIVE))
+        for s in 'ab':
+            self.snapshot['slot-unbootable:'+s]='yes'
+            self.snapshot['slot-retry-count:'+s]='0'
+        self.save_snapshot()
+        args.apply=False
+        args.serial=args.attempt=args.confirm=None
+        args.unchanged=False
+        self.enterContext(redirect_stdout(StringIO()))
+        self.enterContext(redirect_stderr(StringIO()))
+        return args
+
+    def test_only_dual_exhaustion_can_request_rearm(self):
+        args=self.rearm_args()
+        with patch.object(rearm.subprocess,'run',side_effect=AssertionError('offline plan contacted a device')):
+            self.assertEqual(rearm.action(args),0)
+            for key,val in [('slot-unbootable:a','no'),('slot-retry-count:b','1'),('slot-successful:a','yes'),
+                            ('slot-unbootable:b','no'),('current-slot','b'),('unlocked','no'),('product','other')]:
+                self.save_snapshot({key:val})
+                with self.assertRaises(ValueError):
+                    rearm.action(args)
+            self.save_snapshot()
+            args.apply=True
+            args.attempt=self.folder/'new.sheng-slot.json'
+            args.serial=fixtures.SERIAL
+            args.unchanged=True
+            args.confirm='restore-retries-only-a'
+            for key,val in [('confirm','restore-retries-only-b'),('serial','other'),('serial',fixtures.SERIAL.lower()),
+                            ('unchanged',False),('attempt',None)]:
+                with patch.object(args,key,val), self.assertRaises(ValueError):
+                    rearm.action(args)
+            self.assertFalse(args.attempt.exists())
+
+    def test_one_command_no_flash_no_reboot_no_blind_retry(self):
+        args=self.rearm_args()
+        args.apply=True
+        args.serial=fixtures.SERIAL
+        args.unchanged=True
+        args.confirm='restore-retries-only-a'
+        binary=str((self.folder/'fake-fastboot').resolve())
+        self.enterContext(patch.object(rearm.shutil,'which',return_value=binary))
+        for outcome in ('ok','stale','timeout','failure','other-slot','no-change','already-attempted',
+                        'no-ack','wrong-ack','transport'):
+            fields=self.snapshot.copy()
+            local=self.folder/outcome
+            local.mkdir()
+            args.snapshot=local/'before.txt'
+            args.snapshot.write_bytes((self.folder/'snapshot').read_bytes())
+            args.attempt=local/'attempt.sheng-slot.json'
+            if outcome=='already-attempted':
+                args.attempt.write_text('already recorded')
+            queries,requests=[],[]
+            def command(cmd,**kw):
+                self.assertEqual(cmd[:3],[binary,'-s',fixtures.SERIAL])
+                self.assertEqual(len(cmd),5)
+                self.assertIs(kw.get('stdin'),slots.subprocess.DEVNULL)
+                self.assertFalse(kw.get('shell'))
+                if cmd[3]=='getvar':
+                    queries.append(cmd[4])
+                    if outcome=='stale' and len(queries)>16:
+                        fields['slot-retry-count:b']='2'
+                    return SimpleNamespace(returncode=0,stdout=cmd[4]+': '+fields[cmd[4]]+'\n')
+                self.assertEqual(cmd[3:],['set_active','a'])
+                self.assertEqual(len(queries),48)
+                self.assertTrue(args.attempt.exists())
+                requests.append(cmd[3])
+                if outcome=='timeout':
+                    raise slots.subprocess.TimeoutExpired(cmd,15)
+                if outcome!='no-change':
+                    fields['slot-unbootable:a']='no'
+                    fields['slot-retry-count:a']='7'
+                if outcome=='other-slot':
+                    fields['slot-retry-count:b']='7'
+                ack="Setting current slot to 'a'       OKAY [  0.001s]\nFinished. Total time: 0.001s\n"
+                output={'failure':'FAILED','no-ack':'','wrong-ack':ack.replace("'a'","'b'"),
+                        'transport':'fastboot: error: wait'}.get(outcome,ack)
+                return SimpleNamespace(returncode=0,stdout=output)
+            with patch.object(rearm.subprocess,'run',side_effect=command):
+                if outcome in ('stale','already-attempted'):
+                    with self.assertRaises((ValueError,FileExistsError)):
+                        rearm.action(args)
+                    self.assertEqual(requests,[])
+                else:
+                    self.assertEqual(rearm.action(args),0 if outcome=='ok' else 3)
+                    self.assertEqual(requests,['set_active'])
+                    self.assertNotIn(fixtures.SERIAL,args.attempt.read_text())
+                    self.assertTrue(args.attempt.is_file())
+                    self.assertTrue(Path(str(args.attempt)+'.readback').is_file())
+                    fields=self.snapshot.copy()
+                    args.attempt=local/'other.sheng-slot.json'
+                    with self.assertRaises(ValueError):
+                        rearm.action(args)
+                    self.assertEqual(requests,['set_active'])
+
+    def test_neither_same_slot_getvar_nor_rearm_proves_success(self):
+        args=self.rearm_args()
+        original,slot=rearm.guard(args)
+        self.assertEqual(slot,'a')
+        for s in 'ab':
+            before=dict(original,**{'current-slot':s})
+            for count in range(1,8):
+                expected={**before,'slot-unbootable:'+s:'no','slot-retry-count:'+s:count}
+                rearm.readback(before,expected)
+                for key,val in [('slot-successful:'+s,'yes'),('device_tag','x'),('current-slot','b' if s=='a' else 'a')]:
+                    with self.assertRaises(ValueError):
+                        rearm.readback(before,{**expected,key:val})
 
     def test_rollback_files_and_payload_guard(self):
         def read(offset,count):
