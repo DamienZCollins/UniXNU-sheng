@@ -21,8 +21,8 @@ next_action = ["Compare the effective status output whenever a profile, source o
 
 [[area.evidence]]
 kind = "source"
-reference = ".github/workflows/boot-8gb.yml"
-result = "A build marker on the maintenance branch requests the fixed 8 GiB source build. The job accepts no boot, identity, memory, or installation inputs. It uploads one boot image and its SHA256 sidecar."
+reference = ".github/workflows/package.yml"
+result = "Manual dispatch on the maintenance branch requests the fixed 8 GiB source build. The job accepts no boot, identity, memory, or installation inputs. It uploads one boot image and its SHA256 sidecar."
 
 [[area.evidence]]
 kind = "source"

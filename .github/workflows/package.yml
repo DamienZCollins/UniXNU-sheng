@@ -1,227 +1,102 @@
-name: package
-
-# Maintenance builds for the existing 8 GiB installation only.
-# Never generate, overwrite or upload the installation seed from this branch.
+name: sheng-8gb
+# Run this workflow on the maintenance branch only.
 on:
   workflow_dispatch:
-    inputs:
-      os:
-        description: "Installed profile"
-        type: choice
-        options: ["macos"]
-        default: "macos"
-      page_size:
-        description: "Installed page size"
-        type: choice
-        options: ["16k"]
-        default: "16k"
-      ram:
-        description: "Installed memory profile"
-        type: choice
-        options: ["8gb"]
-        default: "8gb"
-      init_data:
-        description: "Leave disabled. Initialization is rejected."
-        type: boolean
-        default: false
-      host:
-        description: "Standard macOS build host"
-        type: choice
-        options: ["macos-26-intel", "macos-26", "macos-15"]
-        default: "macos-26-intel"
 
 permissions:
   contents: read
   actions: read
 
 concurrency:
-  group: package-${{ github.ref }}-${{ inputs.os }}-${{ inputs.page_size }}
+  group: sheng-8gb-source
   cancel-in-progress: false
 
 jobs:
-  package:
-    runs-on: ${{ inputs.host == 'macos-15' && 'macos-15' || inputs.host == 'macos-26' && 'macos-26' || 'macos-26-intel' }}
-    timeout-minutes: 360
+  build:
+    if: github.repository == 'DamienZCollins/UniXNU-sheng' && github.ref == 'refs/heads/sheng-8g-v112-aks-defaults-20261231'
+    runs-on: macos-26-intel
+    timeout-minutes: 180
     env:
       HOMEBREW_NO_AUTO_UPDATE: 1
     steps:
-      - name: validate maintenance request
-        run: |
-          python3 - <<'PY'
-          import json, os, pathlib
-          req = json.loads(pathlib.Path(os.environ['GITHUB_EVENT_PATH']).read_text())['inputs']
-          expected = {'os':'macos','page_size':'16k','ram':'8gb','init_data':'false'}
-          if any(str(req.get(k,'')).lower() != v for k,v in expected.items()):
-              raise SystemExit('This branch only supports boot updates on the existing 8 GiB installation')
-          PY
-          uname -m
-          df -h .
       - uses: actions/checkout@v4
         with:
           path: device
           submodules: recursive
           persist-credentials: false
-
-      - name: resolve pinned companions
-        id: refs
+      - name: Prepare image verifier and read companion pins
+        id: pins
         run: |
-          eval "$(python3 - device/configs/companion-pins.toml <<'PY'
-          import re, shlex, sys
-          from pathlib import Path
-
-          text = Path(sys.argv[1]).read_text(encoding='utf-8')
-          pins = {}
-          try:
-              import tomllib
-              data = tomllib.loads(text)
-              for key in ('unixnu', 'nativemetal', 'uefi'):
-                  pins[key] = data['companion'][key]['commit']
-          except ModuleNotFoundError:
-              sec = None
-              for raw in text.splitlines():
-                  line = raw.split('#', 1)[0].strip()
-                  if not line:
-                      continue
-                  m = re.match(r'^\[companion\.([a-z0-9_]+)\]$', line)
-                  if m:
-                      sec = m.group(1)
-                      continue
-                  m = re.match(r'^commit\s*=\s*"([0-9a-fA-F]{40})"$', line)
-                  if sec and m:
-                      pins[sec] = m.group(1)
-          for key in ('unixnu', 'nativemetal', 'uefi'):
-              sha = pins.get(key, '')
-              if not re.fullmatch(r'[0-9a-f]{40}', sha):
-                  raise SystemExit(f'Invalid or missing 40-hex commit for companion.{key}: {sha!r}')
-              print(f'PIN_{key.upper()}={shlex.quote(sha)}')
+          python3 -m venv "$RUNNER_TEMP/sheng-python"
+          echo "$RUNNER_TEMP/sheng-python/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/sheng-python/bin/python" -m pip install --only-binary=:all: -r device/scripts/maintenance-requirements.txt
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import pathlib, re, tomllib
+          pins = tomllib.loads(pathlib.Path('device/configs/companion-pins.toml').read_text())['companion']
+          for name in ('unixnu', 'nativemetal', 'uefi'):
+              sha = pins[name]['commit']
+              if not re.fullmatch('[0-9a-f]{40}', sha):
+                  raise SystemExit(f'Invalid {name} pin')
+              print(f'{name}={sha}')
           PY
-          )"
-          {
-            echo "unixnu_ref=$PIN_UNIXNU"
-            echo "nativemetal_ref=$PIN_NATIVEMETAL"
-            echo "uefi_ref=$PIN_UEFI"
-            echo "effective_page=16k"
-            echo "work_dir=UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos"
-          } >> "$GITHUB_OUTPUT"
-
+      - name: Verify the existing installation seed before building
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 device/scripts/maintenance-boot.py restore "$RUNNER_TEMP/data.dbr"
+          python3 device/scripts/maintenance-boot.py check-seed "$RUNNER_TEMP/data.dbr"
       - uses: actions/checkout@v4
         with:
           repository: UniXNU/UniXNU
-          ref: ${{ steps.refs.outputs.unixnu_ref }}
+          ref: ${{ steps.pins.outputs.unixnu }}
           path: UniXNU
           submodules: recursive
           persist-credentials: false
       - uses: actions/checkout@v4
         with:
           repository: UniXNU/NativeMetal
-          ref: ${{ steps.refs.outputs.nativemetal_ref }}
+          ref: ${{ steps.pins.outputs.nativemetal }}
           path: NativeMetal
           persist-credentials: false
       - uses: actions/checkout@v4
         with:
           repository: UniXNU/uefi-sheng
-          ref: ${{ steps.refs.outputs.uefi_ref }}
+          ref: ${{ steps.pins.outputs.uefi }}
           path: uefi-sheng
-          submodules: false
           persist-credentials: false
-
-      - name: select Xcode
+      - name: Select Xcode 26
         run: |
-          XCODE_DEV=""
-          if [ -d "/Applications/Xcode_26.6.app/Contents/Developer" ]; then
-            XCODE_DEV="/Applications/Xcode_26.6.app/Contents/Developer"
-          else
-            LATEST_26=$(ls -d /Applications/Xcode_26.*.app 2>/dev/null | sort -V | tail -n 1 || true)
-            if [ -n "$LATEST_26" ] && [ -d "$LATEST_26/Contents/Developer" ]; then
-              XCODE_DEV="$LATEST_26/Contents/Developer"
-            elif [ -d "/Applications/Xcode.app/Contents/Developer" ]; then
-              XCODE_DEV="/Applications/Xcode.app/Contents/Developer"
-            fi
-          fi
-          [ -n "$XCODE_DEV" ] || { echo "No usable Xcode installation found under /Applications" >&2; exit 1; }
-          echo "DEVELOPER_DIR=$XCODE_DEV" >> "$GITHUB_ENV"
-          DEVELOPER_DIR="$XCODE_DEV" xcodebuild -version
-          DEVELOPER_DIR="$XCODE_DEV" xcrun --sdk iphoneos --show-sdk-version
-
-      - name: build the optional desktop helper
-        id: desktop
-        continue-on-error: true
-        run: bash device/tools/sheng-desk/build.sh "$GITHUB_WORKSPACE/desktop"
-
-      - name: desktop helper
-        if: steps.desktop.outcome == 'success'
-        uses: actions/upload-artifact@v4
-        with:
-          name: Sheng-Desk
-          retention-days: 1
-          if-no-files-found: error
-          path: desktop/Sheng-Desk.zip
-
-      - name: prepare macOS cross tools
+          app=$(ls -d /Applications/Xcode_26.*.app | sort -V | tail -1)
+          if [ -d /Applications/Xcode_26.6.app ]; then app=/Applications/Xcode_26.6.app; fi
+          export DEVELOPER_DIR="$app/Contents/Developer"
+          test -d "$DEVELOPER_DIR"
+          echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+      - name: Prepare macOS cross tools
         timeout-minutes: 25
         run: bash device/scripts/prepare-maintenance-host.sh
-
-      - name: restore the original installation from this fork
-        env:
-          GH_TOKEN: ${{ github.token }}
-          WORK_DIR: ${{ steps.refs.outputs.work_dir }}
-        run: |
-          python3 - <<'PY'
-          import hashlib, io, json, os, pathlib, urllib.request, zipfile
-          base = os.environ['GITHUB_API_URL'] + '/repos/' + os.environ['GITHUB_REPOSITORY']
-          req = urllib.request.Request(base + '/actions/artifacts/18152415377/zip')
-          req.add_unredirected_header('Authorization','Bearer ' + os.environ['GH_TOKEN'])
-          with urllib.request.urlopen(req,timeout=120) as r:
-              blob = r.read(24 * 1024 * 1024)
-          if hashlib.sha256(blob).hexdigest() != 'e5bb8c8163cea665baf109ec1ac5edfcbc1b5bd468eb58af209fa0f88f22b45f':
-              raise SystemExit('Original installation archive could not be verified')
-          path = pathlib.Path(os.environ['WORK_DIR'])/'runtime'
-          path.mkdir(parents=True,exist_ok=True)
-          with zipfile.ZipFile(io.BytesIO(blob)) as src:
-              seed, record = (src.read(n) for n in ('data.dbr','inputs.json'))
-          if hashlib.sha256(seed).hexdigest() != json.loads(record)['inputs']['data_ramdisk']['sha256']:
-              raise SystemExit('Seed does not match the original installation manifest')
-          for name, data in (('data.dbr',seed), ('inputs.json',record)):
-              with (path/name).open('xb') as f:
-                  f.write(data)
-          print('Verified the original v1.0.2 installation archive and Data seed')
-          PY
-
-      - name: package
-        working-directory: device
-        env:
-          UNIXNU_UNIQUE_CHIP_ID: "00000001"
-          GITHUB_TOKEN: ${{ github.token }}
-          OS_PROFILE: ${{ inputs.os }}
-          PAGE_SIZE: ${{ steps.refs.outputs.effective_page }}
-          RAM_TARGET: ${{ inputs.ram }}
-        run: |
-          args=(
-            --os "$OS_PROFILE"
-            --page-size "$PAGE_SIZE"
-            --ram "$RAM_TARGET"
-            --gpu-backend native
-            --unixnu ../UniXNU
-            --uefi ../uefi-sheng
-          )
-          scripts/package.sh "${args[@]}"
-
-      - name: images
-        uses: actions/upload-artifact@v4
-        with:
-          name: images-macos-16k-8gb
-          retention-days: 1
-          if-no-files-found: error
-          path: ${{ steps.refs.outputs.work_dir }}/boot/boot-8gb.img
-
-      - name: macOS audio and desktop checks
-        if: always() && !cancelled() && steps.refs.outcome == 'success'
+      - name: Run maintenance checks
         working-directory: device
         run: |
+          python3 scripts/check-aks-diag-export-host.py
+          python3 scripts/check-battery-host.py
+          python3 scripts/check-charge-thermal-host.py
+          python3 scripts/check-charger-auth-host.py
+          python3 scripts/check-sheng-sleep-callbacks-host.py
           python3 scripts/check-audio-enhancement-host.py
           python3 scripts/check-audio-client-host.py
           python3 scripts/check-audio-command-host.py
-          python3 scripts/check-sheng-desk-host.py
-          python3 scripts/check-sheng-sleep-callbacks-host.py
-          python3 scripts/check-aks-diag-export-host.py
-          test "${{ steps.desktop.outcome }}" = success
+      - name: Build and verify sheng macOS 27.3 16K 8 GiB
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: bash device/scripts/build-maintenance.sh "$RUNNER_TEMP/data.dbr" "$GITHUB_WORKSPACE/verified"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sheng-8gb-boot
+          retention-days: 14
+          compression-level: 0
+          if-no-files-found: error
+          path: |
+            verified/boot-8gb.img
+            verified/boot-8gb.img.sha256
