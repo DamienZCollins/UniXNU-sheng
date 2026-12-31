@@ -2,6 +2,13 @@
 
 本记录只覆盖 `sheng-8g-v112-aks-defaults-20261231`。构建步骤和操作边界见 [FORK.md](FORK.md)。上游功能移植的原始记录见 [8 GB 整合说明](reports/8gb-macos-integration.md)。
 
+## 2026-12-31 · 整合温控与电源工具
+
+- `fix-aks-keybag`、`v102-port`、`v112-port` 三条历史分支的最后构建提交 `9e924e6`、`f21c946`、`2a3fb9c` 已在共同历史中。保留维护分支恢复的 AKS 默认参数和原安装种子校验。
+- 合入 [温控保护和 Sheng Power](https://github.com/DamienZCollins/UniXNU-sheng/commit/af2e039a4) 及[配套测试和构建改动](https://github.com/DamienZCollins/UniXNU-sheng/commit/c572e1ced)。接口超温后若采样中断，保留限流保护。缺少电池温度时，已有的更低电流上限继续生效。修正 C++17 下枚举与整数类型混用的编译警告。
+- [Sheng Power](tools/sheng-power/README.md) 和 [Sheng Desk](tools/sheng-desk/README.md) 在独立目录编译、自测。维护流程只发布 boot 及其校验文件。统一用 `scripts/maintenance-boot.py` 恢复并校验原始种子，避免保留两套归档解包流程。
+- 新增电池和接口温度分开恢复的回归用例。GCC 13 和 Clang 20 均通过 297 项温控检查与 76 项面板检查。主机测试使用模拟数据。合并后尚未在 macOS 编译应用或完整内核，也没有新增真机结果。
+
 ## 2026-12-31 · RC1 临时启动候选
 
 ### 同步与选取

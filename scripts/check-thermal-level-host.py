@@ -243,6 +243,8 @@ public:
 static IOPMrootDomain gRootDomain;
 static bool gRootDomainReady = true;
 
+// The mock platform owns its published service until host teardown.
+static OSObject *gPublishedService = nullptr;
 class IOService : public OSObject {
 public:
     virtual bool init() { return true; }
@@ -252,7 +254,7 @@ public:
     virtual void terminate() {}
     void setProperty(const char *, const char *) {}
     void setProperty(const char *, OSObject *) {}
-    void registerService() {}
+    void registerService() { assert(!gPublishedService); gPublishedService = this; }
     static IOService *getPlatform() { static IOService plat; return &plat; }
     static IOPMrootDomain *getPMRootDomain() { return gRootDomainReady ? &gRootDomain : nullptr; }
 };
@@ -471,6 +473,9 @@ int main() {
     assert(sheng_thermal_pressure_level == THERMAL_LEVEL_NOMINAL);
     assert(gIopmEvents.size() == 6 && gIopmEvents.back().val == 0u);
 
+    assert(gPublishedService);
+    delete gPublishedService;
+    gPublishedService = nullptr;
     delete gLock;
     gLock = nullptr;
     std::printf("PASS: thermal_level_production_cpp (IOPMrootDomain + 10s hold + kIOPMOverTemp + sleeping gate)\n");

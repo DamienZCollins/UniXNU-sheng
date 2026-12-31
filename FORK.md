@@ -9,12 +9,35 @@
 | 项目 | 维护方式 |
 | --- | --- |
 | `main` | 跟踪上游。2026-12-31 对齐 `d08f67e1`，与 v1.1.2 相同。不要用此分支构建日用镜像。 |
-| `sheng-8g-v112-aks-defaults-20261231` | 日常整合分支。保留 `6e91b2f0` 的 14 项功能移植，另选 #1 修复离线日志换行。 |
+| `sheng-8g-v112-aks-defaults-20261231` | 8 GB 维护分支。以 `2a3fb9c` 为共同起点，整合 AKS 默认参数、只读诊断及温控分支的保护逻辑和工具。 |
+| `sheng-8g-v112-thermal-20261231` | 保留实验历史。两笔提交已合入维护分支，旧打包流程由现有维护脚本接替。 |
 | 构建目标 | 8 GB RAM，16 KiB CPU 页，4 KiB GPU 页，NativeMetal。固定配套源码，见 [companion-pins.toml](configs/companion-pins.toml)、`feeds.toml` 和 `unixnu.lock`。 |
 | 已安装系统 | 沿用安装时的原始 Data 种子。默认 `aks-sls=3 aks-keybag=1 aks-data-identity=1`。不重新生成种子，不改身份。 |
 | 产物 | 仅 `boot-8gb.img` 和 `boot-8gb.img.sha256`。固件菜单只留 Boot、Restart、Power off，默认 Boot。 |
 
-原有适配分为外接显示与面板（#247、#301、#302、#316、#332、#371、#380）、按键和无线（#260、#280、#333、#373）、温度读数和构建稳定性（#319、#324、#327）。这是按功能移植的清单，合并原 PR 前仍要核对差异。#301 提供可选面板时序，面板刷新率不能代替桌面合成帧率。
+### 哪些改动进入了哪个版本
+
+| 版本 | 包含的改动 | 验证范围 |
+| --- | --- | --- |
+| [原始成功构建 `2a3fb9c`](https://github.com/DamienZCollins/UniXNU-sheng/actions/runs/52713372406) | v1.1.2、14 项板级适配、Wi-Fi 扫描修正、[蓝牙驱动 #12](https://github.com/UniXNU/QcaBluetooth/pull/12)、提前准备指纹固件。旧参数为 `aks-keybag=0`，未传 `aks-sls`。 | 8 GB 构建成功。Sheng Desk 单独打包。 |
+| RC1 | 复用上行的内核和固件，以 `6e91b2f` 的参数重打包，移除初始化菜单。 | 一次临时启动到桌面。 |
+| 整合后的维护源码 | 保留 RC1 的启动参数。加入 USB-C 接口过热时的采样丢失保护、Sheng Power、充电诊断和离线帧日志修正。 | 主机测试。驱动改动需要重新编译内核，复现 RC1 不会带入这些改动。 |
+
+14 项适配分为外接显示与面板（#247、#301、#302、#316、#332、#371、#380）、按键和无线（#260、#280、#333、#373）、温度读数和构建稳定性（#319、#324、#327）。[整合说明](reports/8gb-macos-integration.md)列出各项来源和移植范围。#301 提供可选的 60/120 Hz 面板时序，默认 120 Hz。桌面合成帧率需单独测量。
+
+相对上游 v1.1.2，设备子模块只有 `drivers/QcaBluetooth` 改变。UniXNU、NativeMetal、UEFI、SM8550 和其余设备驱动沿用上游固定版本。维护分支已恢复上游的 AKS 选项，`board.toml` 保留的差异是矩形屏幕的显示描述。
+
+### 两个独立工具
+
+- [Sheng Desk](tools/sheng-desk/README.md) 提供屏幕键盘入口、限时保持唤醒和状态摘要。
+- [Sheng Power](tools/sheng-power/README.md) 显示电池与接口温度、CPU 负载和电源模式。切换低功耗与标准模式需要用户确认和本机管理员授权。
+
+两个工具都不会随 boot 自动安装。需要应用时，在装有 Xcode 的 Mac 上从仓库根目录分别构建。
+
+```bash
+bash tools/sheng-desk/build.sh "$PWD/../artifacts/apps"
+bash tools/sheng-power/build.sh "$PWD/../artifacts/apps"
+```
 
 ## 先确定构建方式
 
@@ -74,7 +97,7 @@ python3 scripts/maintenance-boot.py verify ../artifacts/source-candidate/boot-8g
 
 1. 首先从本 fork 同分支已经成功的维护构建读取原始种子，找不到时核对固定的历史归档。归档和种子分别校验 SHA256。
 2. 归档已过期时，可由仓库所有者提供名为 `SHENG_SEED_URL` 的临时私有 HTTPS 直链密钥。仅恢复步骤读取，拒绝重定向和不匹配的种子。不要把链接放进仓库、公开附件或调度参数。输入不可用时构建停止。
-3. 运行主机检查，编译 8 GB 镜像，校验构建清单、v4 封装、菜单、启动参数、种子和其余七个文件，最后上传一个含两个文件的归档。下载后再次运行 `verify`。
+3. 运行主机检查，在临时目录编译并自测两个独立工具。编译 8 GB 镜像，校验构建清单、v4 封装、菜单、启动参数、种子和其余七个文件，最后只上传镜像与校验文件。下载后再次运行 `verify`。
 
 2026-12-31 GitHub 拒绝调度，返回 HTTP 422。当前打包工作流停用，尚无本轮云端成功记录。恢复后应先确认调度针对整合分支，再核对完整构建日志与下载内容。
 

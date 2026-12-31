@@ -86,11 +86,22 @@ jobs:
           python3 scripts/check-aks-diag-export-host.py
           python3 scripts/check-battery-host.py
           python3 scripts/check-charge-thermal-host.py
+          python3 scripts/check-thermal-level-host.py
+          python3 scripts/check-power-policy-host.py
+          python3 scripts/check-sheng-power-host.py
+          python3 scripts/check-sheng-desk-host.py
+          python3 scripts/check-maintenance-sample.py
+          python3 scripts/check-sheng-frame-timing.py
           python3 scripts/check-charger-auth-host.py
           python3 scripts/check-sheng-sleep-callbacks-host.py
           python3 scripts/check-audio-enhancement-host.py
           python3 scripts/check-audio-client-host.py
           python3 scripts/check-audio-command-host.py
+      - name: Build and self-test the standalone apps outside the boot payload
+        working-directory: device
+        run: |
+          bash tools/sheng-power/build.sh "$RUNNER_TEMP/sheng-power"
+          bash tools/sheng-desk/build.sh "$RUNNER_TEMP/sheng-desk"
       - name: Build and verify sheng macOS 27.3 16K 8 GiB
         env:
           GITHUB_TOKEN: ${{ github.token }}
