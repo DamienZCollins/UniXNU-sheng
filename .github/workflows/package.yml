@@ -143,6 +143,25 @@ jobs:
           DEVELOPER_DIR="$XCODE_DEV" xcodebuild -version
           DEVELOPER_DIR="$XCODE_DEV" xcrun --sdk iphoneos --show-sdk-version
 
+      - name: test temperature and power policy
+        working-directory: device
+        run: |
+          python3 scripts/check-charge-thermal-host.py
+          python3 scripts/check-thermal-level-host.py
+          python3 scripts/check-power-policy-host.py
+          python3 scripts/check-sheng-power-host.py
+
+      - name: build the foreground power panel
+        run: bash device/tools/sheng-power/build.sh "$GITHUB_WORKSPACE/panel"
+
+      - name: power panel
+        uses: actions/upload-artifact@v4
+        with:
+          name: Sheng-Power
+          retention-days: 1
+          if-no-files-found: error
+          path: panel/Sheng-Power.zip
+
       - name: build the optional desktop helper
         id: desktop
         continue-on-error: true
@@ -161,31 +180,29 @@ jobs:
         timeout-minutes: 25
         run: bash device/scripts/prepare-maintenance-host.sh
 
-      - name: restore the original installation from this fork
+      - name: download the previous boot archive from this fork
         env:
           GH_TOKEN: ${{ github.token }}
-          WORK_DIR: ${{ steps.refs.outputs.work_dir }}
         run: |
           python3 - <<'PY'
-          import hashlib, io, json, os, pathlib, urllib.request, zipfile
+          import os, pathlib, urllib.request
           base = os.environ['GITHUB_API_URL'] + '/repos/' + os.environ['GITHUB_REPOSITORY']
-          req = urllib.request.Request(base + '/actions/artifacts/18152415377/zip')
+          req = urllib.request.Request(base + '/actions/artifacts/18227243785/zip')
           req.add_unredirected_header('Authorization','Bearer ' + os.environ['GH_TOKEN'])
-          with urllib.request.urlopen(req,timeout=120) as r:
-              blob = r.read(24 * 1024 * 1024)
-          if hashlib.sha256(blob).hexdigest() != 'e5bb8c8163cea665baf109ec1ac5edfcbc1b5bd468eb58af209fa0f88f22b45f':
-              raise SystemExit('Original installation archive could not be verified')
-          path = pathlib.Path(os.environ['WORK_DIR'])/'runtime'
-          path.mkdir(parents=True,exist_ok=True)
-          with zipfile.ZipFile(io.BytesIO(blob)) as src:
-              seed, record = (src.read(n) for n in ('data.dbr','inputs.json'))
-          if hashlib.sha256(seed).hexdigest() != json.loads(record)['inputs']['data_ramdisk']['sha256']:
-              raise SystemExit('Seed does not match the original installation manifest')
-          for name, data in (('data.dbr',seed), ('inputs.json',record)):
-              with (path/name).open('xb') as f:
-                  f.write(data)
-          print('Verified the original v1.0.2 installation archive and Data seed')
+          path = pathlib.Path(os.environ['RUNNER_TEMP'])/'base-boot.zip'
+          with urllib.request.urlopen(req,timeout=180) as r, path.open('xb') as out:
+              out.write(r.read(86 * 1024 * 1024))
           PY
+
+      - name: recover the existing runtime from the verified base image
+        env:
+          WORK_DIR: ${{ steps.refs.outputs.work_dir }}
+        run: |
+          curl --proto '=https' --fail --silent --show-error --retry 3 --max-time 120 \
+            https://files.pythonhosted.org/packages/4d/76/000131226f9a4a9a3751dd93d58b46b6a89c29f4c43442c95fd3cab7a5e0/uefi_firmware-1.17.tar.gz \
+            -o "$RUNNER_TEMP/efi.tgz"
+          python3 device/scripts/restore-maintenance-seed.py "$RUNNER_TEMP/base-boot.zip" \
+            "$RUNNER_TEMP/efi.tgz" "$WORK_DIR/runtime"
 
       - name: package
         working-directory: device
