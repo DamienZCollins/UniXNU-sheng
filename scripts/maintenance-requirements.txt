@@ -1,0 +1,7 @@
+# Python 3.12. FAT reader (fs 2.x) still uses pkg_resources.
+uefi-firmware==1.17
+pyfatfs==1.1.0
+fs==2.4.16
+setuptools==80.9.0
+six==1.17.0
+appdirs==1.4.4

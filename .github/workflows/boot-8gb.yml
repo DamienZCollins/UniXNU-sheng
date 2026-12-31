@@ -1,0 +1,100 @@
+name: sheng-8gb
+# main mirrors upstream. The integration branch opts in with a build commit.
+on:
+  push:
+    branches: [sheng-8g-v112-aks-defaults-20261231]
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: sheng-8gb-source
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.repository == 'DamienZCollins/UniXNU-sheng' && contains(github.event.head_commit.message, '[boot-8gb]')
+    runs-on: macos-26-intel
+    timeout-minutes: 180
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: device
+          submodules: recursive
+          persist-credentials: false
+      - name: Prepare image verifier and read companion pins
+        id: pins
+        run: |
+          python3 -m venv "$RUNNER_TEMP/sheng-python"
+          echo "$RUNNER_TEMP/sheng-python/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/sheng-python/bin/python" -m pip install --only-binary=:all: -r device/scripts/maintenance-requirements.txt
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import pathlib, re, tomllib
+          pins = tomllib.loads(pathlib.Path('device/configs/companion-pins.toml').read_text())['companion']
+          for name in ('unixnu', 'nativemetal', 'uefi'):
+              sha = pins[name]['commit']
+              if not re.fullmatch('[0-9a-f]{40}', sha):
+                  raise SystemExit(f'Invalid {name} pin')
+              print(f'{name}={sha}')
+          PY
+      - name: Verify the existing installation seed before building
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 device/scripts/maintenance-boot.py restore "$RUNNER_TEMP/data.dbr"
+          python3 device/scripts/maintenance-boot.py check-seed "$RUNNER_TEMP/data.dbr"
+      - uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: ${{ steps.pins.outputs.unixnu }}
+          path: UniXNU
+          submodules: recursive
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: UniXNU/NativeMetal
+          ref: ${{ steps.pins.outputs.nativemetal }}
+          path: NativeMetal
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: UniXNU/uefi-sheng
+          ref: ${{ steps.pins.outputs.uefi }}
+          path: uefi-sheng
+          persist-credentials: false
+      - name: Select Xcode 26
+        run: |
+          app=$(ls -d /Applications/Xcode_26.*.app | sort -V | tail -1)
+          if [ -d /Applications/Xcode_26.6.app ]; then app=/Applications/Xcode_26.6.app; fi
+          export DEVELOPER_DIR="$app/Contents/Developer"
+          test -d "$DEVELOPER_DIR"
+          echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+      - name: Prepare macOS cross tools
+        timeout-minutes: 25
+        run: bash device/scripts/prepare-maintenance-host.sh
+      - name: Run maintenance checks
+        working-directory: device
+        run: |
+          python3 scripts/check-aks-diag-export-host.py
+          python3 scripts/check-sheng-sleep-callbacks-host.py
+          python3 scripts/check-audio-enhancement-host.py
+          python3 scripts/check-audio-client-host.py
+          python3 scripts/check-audio-command-host.py
+      - name: Build and verify sheng macOS 27.3 16K 8 GiB
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: bash device/scripts/build-maintenance.sh "$RUNNER_TEMP/data.dbr" "$GITHUB_WORKSPACE/verified"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sheng-8gb-boot
+          retention-days: 14
+          compression-level: 0
+          if-no-files-found: error
+          path: |
+            verified/boot-8gb.img
+            verified/boot-8gb.img.sha256
