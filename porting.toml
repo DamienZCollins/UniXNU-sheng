@@ -1619,6 +1619,11 @@ result = "The AKS change leaves usb=1, the QcomDwc3 selection and the device tre
 
 [[area.evidence]]
 kind = "source"
+reference = "package/ShengBattery.cpp"
+result = "During an attached tick without a valid pack temperature the USB thermistor can request a lower charge current without changing the ADSP thermal level. Hardware behavior during sensor loss remains unverified."
+
+[[area.evidence]]
+kind = "source"
 reference = "https://github.com/UniXNU/QcomDwc3/commit/61dec8a73bf578217fca406339cb4948a5466fa8"
 result = "Pinned drivers/QcomDwc3 to 61dec8a73bf578217fca406339cb4948a5466fa8: defers xHCI port/hub power management and U3 suspend handling to the hardware power tree in ArmDTPlatform (armdt_platform_pm_tree) while keeping Linux ucsi.c and ps5169.c alignment intact."
 
@@ -2153,6 +2158,11 @@ result = "Input limit writes require valid online and limit replies, honor PD in
 kind = "source"
 reference = "package/tests/charge_thermal_host.c"
 result = "The USB guard fixture covers invalid conversions, independent pack and connector recovery, a stricter JEITA limit, and a single release on disconnect."
+
+[[area.evidence]]
+kind = "source"
+reference = "package/ShengChargeThermal.h"
+result = "A hot USB connector retains its existing 1 A ceiling across missing samples. Release requires a confirmed disconnect or a valid connector reading at or below 55 C when pack and power evidence permits relaxation. A missing pack sample can tighten the current request without relaxing an existing lower limit."
 
 [[area.evidence]]
 kind = "source"
@@ -2881,6 +2891,11 @@ result = "The host test passed with the maintenance and v1.1.2 board files. It c
 kind = "source"
 reference = "scripts/check-fingerprint-package.py"
 result = "A network-free package.sh fixture checks the order of firmware preparation, cache reuse, missing or invalid inputs and forwarded options against the production staging script. Enrollment still requires device testing."
+
+[[area.evidence]]
+kind = "source"
+reference = "package/tests/charge_thermal_host.c"
+result = "The host policy fixture covers repeated missing connector samples, the missing-value sentinel, the 55 C release boundary, a missing pack sample, a stricter pack limit and disconnect."
 
 [[area.evidence]]
 kind = "source"
