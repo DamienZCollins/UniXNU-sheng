@@ -21,6 +21,11 @@ next_action = ["Check the dedicated source and license cache, target release flo
 
 [[area.evidence]]
 kind = "source"
+reference = ".github/workflows/temporary-sheng-dual.yml"
+result = "The temporary workflow checks out the 8 GB fork at e292e21 and DualBooter at a41bf05 in disposable directories. It checks the independent 80 GiB unixnu partition, a fresh 56 GiB Data seed and the pinned CN 306 boot. The jobs export encrypted artifacts without modifying the main branch or any tablet. No hardware boot has been verified."
+
+[[area.evidence]]
+kind = "source"
 reference = ".github/workflows/package.yml"
 result = "The consolidated main branch contains the OTA sources. Manual packaging still excludes the OTA profile."
 
