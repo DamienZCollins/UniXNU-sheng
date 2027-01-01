@@ -2471,6 +2471,11 @@ result = "Two local repacks of the existing 8 GiB v4 image produced identical by
 
 [[area.evidence]]
 kind = "source"
+reference = "scripts/package.sh"
+result = "The standard macOS packaging path prepares missing stock fingerprint TAs before runtime assembly and requires manifest validation. Explicit vendor, optional firmware, check and no-dependency modes keep their existing staging policy."
+
+[[area.evidence]]
+kind = "source"
 reference = "scripts/usb-xhci-26C5035r.json"
 result = "The macOS 27.3 xHCI class layout gained method names. Its kernelcache hash, slot targets and diversities are unchanged."
 
@@ -2871,6 +2876,11 @@ reference = "scripts/check-aks-diag-export-host.py"
 revision = "9f38207d6b989bb02a91904b901a1a5fa054ac1f"
 command = "python3 scripts/check-aks-diag-export-host.py --upstream-board upstream-board.toml"
 result = "The host test passed with the maintenance and v1.1.2 board files. It checks the exact AKS settings, forbids reset flags and exercises the diagnostic bounds and key store callbacks. Apple Account sign-in remains unverified."
+
+[[area.evidence]]
+kind = "source"
+reference = "scripts/check-fingerprint-package.py"
+result = "A network-free package.sh fixture checks the order of firmware preparation, cache reuse, missing or invalid inputs and forwarded options against the production staging script. Enrollment still requires device testing."
 
 [[area.evidence]]
 kind = "source"
