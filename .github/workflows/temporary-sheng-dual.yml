@@ -1,0 +1,480 @@
+name: Temporary sheng dual boot
+run-name: "sheng 8 GB / CN 306 / 80 GiB · ${{ github.event.head_commit.message }}"
+on:
+  push:
+    branches: ['ci/dualboot-8gb-20270101-e292e21']
+permissions:
+  contents: read
+env:
+  HOMEBREW_NO_AUTO_UPDATE: "1"
+  SOURCE_COMMIT: 'e292e219dadea26e0e106925404d7e3ef7598b82'
+  MENU_COMMIT: 'a41bf057318caa764bdf21229bc4e3ac4f79574f'
+  BOOT_HASH: 'd76b763a949a1a6664418d027c5a89305bb27e9262775624a4d6fc8a92220fb6'
+  OUT_KEY: ${{ vars.SHENG_BOOT_RECIPIENT }}
+jobs:
+  boot:
+    if: github.repository == 'DamienZCollins/UniXNU-sheng' && github.actor == 'DamienZCollins' && contains(github.event.head_commit.message, '[boot]')
+    runs-on: macos-26-intel
+    timeout-minutes: 285
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Verify recipient and prepare encrypted export
+        run: |
+          set -euo pipefail
+          umask 077
+          export RECORD_DIR="$RUNNER_TEMP/records"
+          echo "RECORD_DIR=$RECORD_DIR" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/age-client" "$RECORD_DIR" "$RUNNER_TEMP/safe"
+          curl -fsSL --proto '=https' --proto-redir '=https' --retry 4 --max-time 150 \
+            https://github.com/FiloSottile/age/releases/download/v1.4.0/age-v1.4.0-darwin-amd64.tar.gz \
+            -o "$RUNNER_TEMP/age.tar.gz"
+          echo "1e85787809b37cd1917f67029f47f47ee9c9940545beb1f60e08ee5feac3fade  $RUNNER_TEMP/age.tar.gz" | shasum -a 256 -c -
+          tar -xzf "$RUNNER_TEMP/age.tar.gz" -C "$RUNNER_TEMP/age-client" age/age
+          export PATH="$RUNNER_TEMP/age-client/age:$PATH"
+          echo "$RUNNER_TEMP/age-client/age" >> "$GITHUB_PATH"
+          test "$(printf '%s' "$OUT_KEY" | shasum -a 256 | cut -d' ' -f1)" = 'aa8340489fa69d02304cf0f799f88cb5409f568b04708ba6efcb46c0112245ef'
+          age -r "$OUT_KEY" -o "$RUNNER_TEMP/discard.age" </dev/null
+          df -h .
+      - name: Verify encrypted CN 306 factory boot before source checkout
+        env:
+          ONCE_URL: ${{ secrets.SHENG_DUAL_306_20270101_URL }}
+          ONCE_KEY: ${{ secrets.SHENG_DUAL_306_20270101_IDENTITY }}
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ "$ONCE_URL" == https://release-assets.githubusercontent.com/* && "$ONCE_KEY" == AGE-SECRET-KEY-* ]]
+          [[ "$ONCE_URL" != *$'\n'* && "$ONCE_URL" != *$'\r'* && "$ONCE_URL" != *'"'* && "$ONCE_URL" != *\\* ]]
+          key=$(mktemp "$RUNNER_TEMP/in.XXXXXXXX")
+          trap 'rm -f "$key" "$RUNNER_TEMP/transfer.age"' EXIT
+          printf '%s\n' "$ONCE_KEY" > "$key"
+          unset ONCE_KEY
+          printf 'url = "%s"\n' "$ONCE_URL" | env -u ONCE_URL curl --disable --fail --silent --proto '=https' \
+            --max-filesize 64000000 --max-time 180 --retry 3 --config - -o "$RUNNER_TEMP/transfer.age"
+          unset ONCE_URL
+          age -d -i "$key" "$RUNNER_TEMP/transfer.age" | gzip -dc > "$RUNNER_TEMP/cn306.img"
+          echo "$BOOT_HASH  $RUNNER_TEMP/cn306.img" | shasum -a 256 -c -
+          test "$(stat -f %z "$RUNNER_TEMP/cn306.img")" = 100663296
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: DamienZCollins/UniXNU-sheng
+          ref: e292e219dadea26e0e106925404d7e3ef7598b82
+          path: device
+          submodules: recursive
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: lihaoyun6/Sheng-XNU-DualBooter
+          ref: a41bf057318caa764bdf21229bc4e3ac4f79574f
+          path: dual
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: UniXNU/UniXNU
+          ref: 114d5fa7cfd0a8108a5c40e95dea0fd6c6aa1197
+          path: UniXNU
+          submodules: recursive
+          persist-credentials: false
+      - name: Apply the stock DualBooter patch in the disposable runner
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, pathlib, subprocess, tomllib
+          def rev(d): return subprocess.check_output(['git','-C',d,'rev-parse','HEAD'],text=True).strip()
+          assert rev('device') == os.environ['SOURCE_COMMIT']
+          assert rev('dual') == os.environ['MENU_COMMIT']
+          assert rev('device/drivers/ShengUfs') == 'd9cdb02ce0f9a601224612cbbc791dc71c101801'
+          assert rev('UniXNU') == tomllib.loads(pathlib.Path('device/configs/companion-pins.toml').read_text())['companion']['unixnu']['commit']
+          PY
+          python3 dual/tools/patch_unixnu_sheng.py device --partition-gib 80 --data-gib 56 --report "$RECORD_DIR/geometry.json"
+          python3 - <<'PY'
+          import json,tomllib,os,pathlib,subprocess
+          from pathlib import Path
+          r=json.loads((Path(os.environ['RECORD_DIR'])/'geometry.json').read_text())
+          assert (r['unixnu_first_lba'],r['unixnu_last_lba'],r['unixnu_bytes'],r['new_userdata_end_lba'],r['data_gib'])==(43035392,64006911,80<<30,43035391,56)
+          def read(path,f): return subprocess.check_output(['git','-C',path,'show','HEAD:'+f],text=True)
+          t=tomllib.loads(read('device','board.toml'))
+          t['userdata'].update(first_lba=43035392,last_lba=64006911)
+          t['payload']['runtime']['data_gib']=56
+          t['os_overrides']['macos-27.3-26C5035r']['payload']['runtime']['data_gib']=56
+          assert t==tomllib.loads(Path('device/board.toml').read_text())
+          old='static const char wanted[] = "userdata";'
+          new='static const char wanted[] = "unixnu";'
+          h=read('device/drivers/ShengUfs','RootLayout.h')
+          assert h.count(old)==1 and h.replace(old,new)==Path('device/drivers/ShengUfs/RootLayout.h').read_text()
+          PY
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: UniXNU/NativeMetal
+          ref: 2ff51c48d99817a3ae586108388e8a3af4cd219b
+          path: NativeMetal
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: UniXNU/uefi-sheng
+          ref: f8cd5789f33614fabee0901fbb512b050efbaa58
+          path: uefi-sheng
+          persist-credentials: false
+      - name: Prepare the verified Intel runner toolchain
+        timeout-minutes: 30
+        run: |
+          set -euo pipefail
+          app=$(printf '%s\n' /Applications/Xcode_26.*.app | sort -V | tail -1)
+          if [ -d /Applications/Xcode_26.6.app ]; then app=/Applications/Xcode_26.6.app; fi
+          export DEVELOPER_DIR="$app/Contents/Developer"
+          test -d "$DEVELOPER_DIR"
+          echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/python" -m pip install --only-binary=:all: -r device/scripts/maintenance-requirements.txt
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+          bash device/scripts/prepare-maintenance-host.sh
+      - name: Build the unmodified selector and run menu tests
+        run: |
+          set -euo pipefail
+          llvm="$(brew --prefix llvm@20)/bin"
+          make -C dual/firmware/selector test
+          make -C dual selector LLVM_BIN="$llvm" AARCH64_CC="$llvm/clang"
+          python3 - <<'PY'
+          import sys,pathlib
+          sys.path.insert(0,'dual/tools')
+          import pack_dual_boot as p
+          p.validate_selector(pathlib.Path('dual/firmware/selector/build/selector.bin').read_bytes())
+          PY
+          sudo -n true
+          df -h .
+      - name: Build macOS 27.3 16K for the separate 8 GB profile and initialize new 56 GiB Data
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          UNIXNU_DATA_GIB: "56"
+          UNIXNU_QCOM_IRIS_ENABLE_ENCODER: "0"
+        run: |
+          set -euo pipefail
+          umask 077
+          unset SHENG_OTA_WORK SHENG_OTA_OWNER SHENG_OTA_FLOOR SHENG_MAINTENANCE_COMMIT UNIXNU_OUT
+          test ! -e "$PWD/UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/runtime/data.dbr"
+          # Freshly generated platform and account values stay in the encrypted owner archive.
+          python3 - <<'PY'
+          import secrets,os,pathlib
+          d=pathlib.Path(os.environ['RECORD_DIR'])
+          (d/'platform.txt').write_text(secrets.token_hex(4)+'\n')
+          (d/'first-login.txt').write_text(secrets.token_urlsafe(20)+'\n')
+          PY
+          export UNIXNU_LAB_PASSWORD="$(cat "$RECORD_DIR/first-login.txt")"
+          export UNIXNU_UNIQUE_CHIP_ID="$(cat "$RECORD_DIR/platform.txt")"
+          cd device
+          bash scripts/package.sh --os macos --page-size 16k --ram 8gb --gpu-backend native \
+            --unixnu "$GITHUB_WORKSPACE/UniXNU" --uefi "$GITHUB_WORKSPACE/uefi-sheng" --init-data \
+            >"$RUNNER_TEMP/private.log" 2>&1
+      - name: Save encrypted first-install inputs before combining
+        run: |
+          set -euo pipefail
+          umask 077
+          work="$PWD/UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos"
+          test -s "$work/boot/boot-8gb.img"
+          test -s "$work/runtime/data.dbr"
+          test -s "$work/runtime/inputs.json"
+          cp "$work/boot/boot-8gb.img" "$work/runtime/data.dbr" "$work/runtime/inputs.json" "$RECORD_DIR/"
+          cp dual/firmware/selector/build/selector.bin "$RECORD_DIR/"
+          cp device/board.toml "$RECORD_DIR/"
+          cp device/drivers/ShengUfs/RootLayout.h "$RECORD_DIR/"
+          cp "$work/package.manifest.json" "$RECORD_DIR/"
+          printf '%s\n%s\n' "$SOURCE_COMMIT" "$MENU_COMMIT" > "$RECORD_DIR/revisions.txt"
+          cd "$RECORD_DIR"
+          shasum -a 256 boot-8gb.img selector.bin data.dbr inputs.json board.toml RootLayout.h geometry.json package.manifest.json revisions.txt first-login.txt platform.txt > SHA256SUMS
+          COPYFILE_DISABLE=1 tar -cf - boot-8gb.img selector.bin data.dbr inputs.json board.toml RootLayout.h geometry.json package.manifest.json revisions.txt first-login.txt platform.txt SHA256SUMS |
+            age -r "$OUT_KEY" -o "$RUNNER_TEMP/safe/first-install.tar.age"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: first-install-encrypted
+          path: ${{ runner.temp }}/safe/first-install.tar.age
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 2
+      - name: Combine HyperOS CN 306 and UniXNU then verify the original Android kernel
+        run: |
+          set -euo pipefail
+          umask 077
+          python3 dual/tools/build_dualboot_images.py --boot-dir "$RECORD_DIR" --stock-boot "$RUNNER_TEMP/cn306.img" \
+            --selector "$RECORD_DIR/selector.bin" --output-dir "$RUNNER_TEMP/dual-output" --patch-report "$RECORD_DIR/geometry.json" \
+            >> "$RUNNER_TEMP/private.log" 2>&1
+          python3 - <<'PY'
+          import pathlib,sys,os,json,hashlib
+          sys.path.insert(0,'dual/tools')
+          import pack_dual_boot as p
+          tmp=pathlib.Path(os.environ['RUNNER_TEMP'])
+          stock=(tmp/'cn306.img').read_bytes()
+          image=(tmp/'dual-output/boot-dualboot-8gb.img').read_bytes()
+          assert len(image)<=p.UNSIGNED_LIMIT and hashlib.sha256(stock).hexdigest()==os.environ['BOOT_HASH']
+          p.verify_image(image)
+          restored=p.unpack_stock_boot(image)
+          assert stock[:len(restored)]==restored and p.read_v4_boot(restored)['kernel']==p.read_v4_boot(stock)['kernel']
+          assert json.loads((tmp/'dual-output/unixnu-patch.json').read_text())['partition_gib']==80
+          print('Combined image verified, bytes',len(image),'headroom to 95 MiB',p.UNSIGNED_LIMIT-len(image))
+          PY
+          cd "$RUNNER_TEMP/dual-output"
+          shasum -a 256 -c SHA256SUMS
+          COPYFILE_DISABLE=1 tar -cf - boot-dualboot-8gb.img boot-dualboot-8gb.json dualboot-build.json unixnu-patch.json SHA256SUMS |
+            age -r "$OUT_KEY" -o "$RUNNER_TEMP/safe/dualboot-8gb-cn306.tar.age"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: dualboot-8gb-cn306-encrypted
+          path: ${{ runner.temp }}/safe/dualboot-8gb-cn306.tar.age
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 2
+      - name: Encrypt failure detail for the local recipient
+        if: failure()
+        run: |
+          set -euo pipefail
+          if test -f "$RUNNER_TEMP/private.log"; then
+            age -r "$OUT_KEY" -o "$RUNNER_TEMP/boot-diagnostic.age" "$RUNNER_TEMP/private.log"
+          fi
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: failure()
+        with:
+          name: boot-private-diagnostic
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: ignore
+          path: ${{ runner.temp }}/boot-diagnostic.age
+  root:
+    if: github.repository == 'DamienZCollins/UniXNU-sheng' && github.actor == 'DamienZCollins' && contains(github.event.head_commit.message, '[root]')
+    runs-on: macos-26-intel
+    timeout-minutes: 210
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Verify recipient and prepare encrypted export
+        run: |
+          set -euo pipefail
+          umask 077
+          export RECORD_DIR="$RUNNER_TEMP/records"
+          echo "RECORD_DIR=$RECORD_DIR" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/age-client" "$RECORD_DIR" "$RUNNER_TEMP/safe"
+          curl -fsSL --proto '=https' --proto-redir '=https' --retry 4 --max-time 150 \
+            https://github.com/FiloSottile/age/releases/download/v1.4.0/age-v1.4.0-darwin-amd64.tar.gz \
+            -o "$RUNNER_TEMP/age.tar.gz"
+          echo "1e85787809b37cd1917f67029f47f47ee9c9940545beb1f60e08ee5feac3fade  $RUNNER_TEMP/age.tar.gz" | shasum -a 256 -c -
+          tar -xzf "$RUNNER_TEMP/age.tar.gz" -C "$RUNNER_TEMP/age-client" age/age
+          export PATH="$RUNNER_TEMP/age-client/age:$PATH"
+          echo "$RUNNER_TEMP/age-client/age" >> "$GITHUB_PATH"
+          test "$(printf '%s' "$OUT_KEY" | shasum -a 256 | cut -d' ' -f1)" = 'aa8340489fa69d02304cf0f799f88cb5409f568b04708ba6efcb46c0112245ef'
+          age -r "$OUT_KEY" -o "$RUNNER_TEMP/discard.age" </dev/null
+          df -h .
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: DamienZCollins/UniXNU-sheng
+          ref: e292e219dadea26e0e106925404d7e3ef7598b82
+          path: device
+          submodules: recursive
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: lihaoyun6/Sheng-XNU-DualBooter
+          ref: a41bf057318caa764bdf21229bc4e3ac4f79574f
+          path: dual
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: UniXNU/UniXNU
+          ref: 114d5fa7cfd0a8108a5c40e95dea0fd6c6aa1197
+          path: UniXNU
+          submodules: false
+          persist-credentials: false
+      - name: Apply the stock DualBooter patch in the disposable runner
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, pathlib, subprocess, tomllib
+          def rev(d): return subprocess.check_output(['git','-C',d,'rev-parse','HEAD'],text=True).strip()
+          assert rev('device') == os.environ['SOURCE_COMMIT']
+          assert rev('dual') == os.environ['MENU_COMMIT']
+          assert rev('device/drivers/ShengUfs') == 'd9cdb02ce0f9a601224612cbbc791dc71c101801'
+          assert rev('UniXNU') == tomllib.loads(pathlib.Path('device/configs/companion-pins.toml').read_text())['companion']['unixnu']['commit']
+          PY
+          python3 dual/tools/patch_unixnu_sheng.py device --partition-gib 80 --data-gib 56 --report "$RECORD_DIR/geometry.json"
+          python3 - <<'PY'
+          import json,tomllib,os,pathlib,subprocess
+          from pathlib import Path
+          r=json.loads((Path(os.environ['RECORD_DIR'])/'geometry.json').read_text())
+          assert (r['unixnu_first_lba'],r['unixnu_last_lba'],r['unixnu_bytes'],r['new_userdata_end_lba'],r['data_gib'])==(43035392,64006911,80<<30,43035391,56)
+          def read(path,f): return subprocess.check_output(['git','-C',path,'show','HEAD:'+f],text=True)
+          t=tomllib.loads(read('device','board.toml'))
+          t['userdata'].update(first_lba=43035392,last_lba=64006911)
+          t['payload']['runtime']['data_gib']=56
+          t['os_overrides']['macos-27.3-26C5035r']['payload']['runtime']['data_gib']=56
+          assert t==tomllib.loads(Path('device/board.toml').read_text())
+          old='static const char wanted[] = "userdata";'
+          new='static const char wanted[] = "unixnu";'
+          h=read('device/drivers/ShengUfs','RootLayout.h')
+          assert h.count(old)==1 and h.replace(old,new)==Path('device/drivers/ShengUfs/RootLayout.h').read_text()
+          PY
+      - name: Prepare pinned IPSW reader and check disk budget
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/root-tools"
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --retry 4 --max-time 220 \
+            https://github.com/blacktop/ipsw/releases/download/v3.1.764/ipsw_3.1.764_macOS_universal.tar.gz -o "$RUNNER_TEMP/ipsw.tgz"
+          echo "db5d91076ad225b86937f20c4a8b3456080c6229757879d307a3a13a12e0fd49  $RUNNER_TEMP/ipsw.tgz" | shasum -a 256 -c -
+          tar -xzf "$RUNNER_TEMP/ipsw.tgz" -C "$RUNNER_TEMP/root-tools" ipsw
+          "$RUNNER_TEMP/root-tools/ipsw" version
+          echo "$RUNNER_TEMP/root-tools" >> "$GITHUB_PATH"
+          for t in aea hdiutil zstd split; do command -v "$t"; done
+          df -h .
+      - name: Generate and verify macOS root with the three pinned verification tables
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          umask 077
+          python3 dual/tools/make_unixnu_root.py --unixnu "$PWD/UniXNU" --device "$PWD/device" \
+            --os macos-27 --partition-gib 80 --raw --output "$RUNNER_TEMP/unixnu-root.raw" \
+            >"$RUNNER_TEMP/private.log" 2>&1
+          test "$(stat -f %z "$RUNNER_TEMP/unixnu-root.raw")" = 17603493888
+          df -h .
+      - name: Compress and encrypt the verified root for local sparse conversion
+        id: wrap
+        run: |
+          set -euo pipefail
+          umask 077
+          cd "$RUNNER_TEMP/safe"
+          zstd -q -T3 -3 -c ../unixnu-root.raw | age -r "$OUT_KEY" | split -b 1500m -a 2 - root.zst.age.
+          python3 - <<'PY'
+          import pathlib,json,hashlib,os
+          def record(f):
+              with f.open('rb') as stream:
+                  return {'name':f.name,'length':f.stat().st_size,'sha256':hashlib.file_digest(stream,'sha256').hexdigest()}
+          parts=[record(x) for x in sorted(pathlib.Path('.').glob('root.zst.age.??'))]
+          assert 0<len(parts)<=12
+          r=record(pathlib.Path('../unixnu-root.raw'))
+          pathlib.Path('root.json').write_text(json.dumps(dict(parts=parts,raw=r,board=os.environ['SOURCE_COMMIT'],menu=os.environ['MENU_COMMIT'],partition_gib=80,data_gib=56),indent=2))
+          print('Encrypted root parts',len(parts),'bytes',sum(p['length'] for p in parts))
+          with open(os.environ['GITHUB_OUTPUT'],'a') as o: print('parts='+str(len(parts)),file=o)
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: root-index
+          path: ${{ runner.temp }}/safe/root.json
+          if-no-files-found: error
+          retention-days: 2
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: success() && steps.wrap.outputs.parts != '' && fromJSON(steps.wrap.outputs.parts) > 0
+        with:
+          name: root-encrypted-aa
+          path: ${{ runner.temp }}/safe/root.zst.age.aa
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 2
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: success() && steps.wrap.outputs.parts != '' && fromJSON(steps.wrap.outputs.parts) > 1
+        with:
+          name: root-encrypted-ab
+          path: ${{ runner.temp }}/safe/root.zst.age.ab
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 2
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: success() && steps.wrap.outputs.parts != '' && fromJSON(steps.wrap.outputs.parts) > 2
+        with:
+          name: root-encrypted-ac
+          path: ${{ runner.temp }}/safe/root.zst.age.ac
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 2
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: success() && steps.wrap.outputs.parts != '' && fromJSON(steps.wrap.outputs.parts) > 3
+        with:
+          name: root-encrypted-ad
+          path: ${{ runner.temp }}/safe/root.zst.age.ad
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 2
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: success() && steps.wrap.outputs.parts != '' && fromJSON(steps.wrap.outputs.parts) > 4
+        with:
+          name: root-encrypted-ae
+          path: ${{ runner.temp }}/safe/root.zst.age.ae
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 2
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: success() && steps.wrap.outputs.parts != '' && fromJSON(steps.wrap.outputs.parts) > 5
+        with:
+          name: root-encrypted-af
+          path: ${{ runner.temp }}/safe/root.zst.age.af
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 2
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: success() && steps.wrap.outputs.parts != '' && fromJSON(steps.wrap.outputs.parts) > 6
+        with:
+          name: root-encrypted-ag
+          path: ${{ runner.temp }}/safe/root.zst.age.ag
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 2
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: success() && steps.wrap.outputs.parts != '' && fromJSON(steps.wrap.outputs.parts) > 7
+        with:
+          name: root-encrypted-ah
+          path: ${{ runner.temp }}/safe/root.zst.age.ah
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 2
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: success() && steps.wrap.outputs.parts != '' && fromJSON(steps.wrap.outputs.parts) > 8
+        with:
+          name: root-encrypted-ai
+          path: ${{ runner.temp }}/safe/root.zst.age.ai
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 2
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: success() && steps.wrap.outputs.parts != '' && fromJSON(steps.wrap.outputs.parts) > 9
+        with:
+          name: root-encrypted-aj
+          path: ${{ runner.temp }}/safe/root.zst.age.aj
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 2
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: success() && steps.wrap.outputs.parts != '' && fromJSON(steps.wrap.outputs.parts) > 10
+        with:
+          name: root-encrypted-ak
+          path: ${{ runner.temp }}/safe/root.zst.age.ak
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 2
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: success() && steps.wrap.outputs.parts != '' && fromJSON(steps.wrap.outputs.parts) > 11
+        with:
+          name: root-encrypted-al
+          path: ${{ runner.temp }}/safe/root.zst.age.al
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 2
+      - name: Encrypt failure detail for the local recipient
+        if: failure()
+        run: |
+          set -euo pipefail
+          if test -f "$RUNNER_TEMP/private.log"; then
+            age -r "$OUT_KEY" -o "$RUNNER_TEMP/root-diagnostic.age" "$RUNNER_TEMP/private.log"
+          fi
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: failure()
+        with:
+          name: root-private-diagnostic
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: ignore
+          path: ${{ runner.temp }}/root-diagnostic.age
