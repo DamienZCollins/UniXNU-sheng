@@ -9,7 +9,7 @@
 | 项目 | 最后保留的内容 |
 | --- | --- |
 | `main` | [构建 #42](https://github.com/DamienZCollins/UniXNU-sheng/actions/runs/52995597277) 对应 `dbe4e1f`。8 GB 启动包和桌面三件套已构建及校验，最终镜像未在平板上运行。 |
-| `dev` | [实验性 OTA 源码](https://github.com/DamienZCollins/UniXNU-sheng/tree/cdaeac96b9547a5054bab72a54c3e75ce18041eb/ota) 保留桌面更新和内核试启动方案。只有离线测试结果，没有可安装的 OTA 版本。 |
+| OTA 实验（原 `dev`，已合入 `main`） | [实验性 OTA 源码](https://github.com/DamienZCollins/UniXNU-sheng/tree/cdaeac96b9547a5054bab72a54c3e75ce18041eb/ota) 保留桌面更新和内核试启动方案。只有离线测试结果，没有可安装的 OTA 版本。 |
 | 原维护分支（已合并删除） | 从 `2a3fb9c` 到 `e164219` 的历史已保留。包含 AKS 默认参数、只读诊断、温控保护和 A/B 恢复工具。 |
 | 温控分支（已删除） | 两笔提交已合入 `d1648bd`，可从该提交追溯实验历史。 |
 | 构建目标 | 8 GB RAM，16 KiB CPU 页，4 KiB GPU 页，NativeMetal。固定配套源码，见 [companion-pins.toml](configs/companion-pins.toml)、`feeds.toml` 和 `unixnu.lock`。 |
@@ -122,7 +122,7 @@ python3 scripts/maintenance-boot.py verify ../artifacts/source-candidate/boot-8g
 
 以下为历史发布流程。临时交接输入和机密已移除，仓库不提供个人安装材料。公开源码本身不足以重建原安装的启动包。
 
-稳定打包只接受 `main` 上的手动请求。默认选择 `tools`。研发版不参与此工作流。
+稳定打包只接受 `main` 上的手动请求。默认选择 `tools`。合并后仍需显式选择独立的 OTA 构建方式，常规工作流不会启用它。
 
 - 工作流只接受手动选择。默认 `tools` 生成两个独立的临时签名应用 ZIP 及白名单纯文本 `Sheng-Tools.zip`，保留 7 天。应用任务不读取安装种子。
 - 只有 `maintenance` 和 `encoder-experiment` 请求镜像。先校验 `SHENG_BOOT_RECIPIENT` 的 age 收件公钥。原始 Data 只在内存中提取并加密传输，临时安装输入使用独立于本机收件密钥的密钥。工作流从受限 GitHub 资产的临时地址 `SHENG_SEED_URL` 读取密文，使用仅本次传输的 `SHENG_SEED_AGE_IDENTITY` 解密并核对原种子摘要。有效输入不得在任务日志中打印。任务不上传明文，失败诊断同样加密。

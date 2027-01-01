@@ -1,6 +1,6 @@
-# Experimental sheng updates on dev
+# Experimental sheng updates
 
-This is the development path for an existing 8 GiB / 256 GB Xiaomi Pad 6S Pro running single-system macOS 27.3, build 26C5035r, with 16 KiB CPU pages. It has offline source checks and simulated transactions. **No OTA-enabled kernel, firmware, helper, live feed or successful hardware update has been demonstrated.** The ordinary workflow on `main` does not include the boot selector.
+The former `dev` branch is preserved in `main` as source only. This experiment targets an existing 8 GiB / 256 GB Xiaomi Pad 6S Pro running single-system macOS 27.3, build 26C5035r, with 16 KiB CPU pages. It has offline source checks and simulated transactions. **No OTA-enabled kernel, firmware, helper, live feed or successful hardware update has been demonstrated.** The ordinary workflow on `main` does not include the boot selector.
 
 | Goal | Start here | What changes |
 | --- | --- | --- |

@@ -22,10 +22,12 @@ Each patch is independent of this fork's installation profile. The linked pull r
 
 ## Versions and verification
 
+`main` contains the maintenance history, the optional [OTA experiment](ota/README.md) and both sheng fixes submitted above. The original build and test results refer to the exact revisions below. The two sheng PR branches remain available for upstream review.
+
 | Source | Scope and evidence |
 | --- | --- |
-| [`main` · dbe4e1f](https://github.com/DamienZCollins/UniXNU-sheng/tree/dbe4e1f89e8e4761fa3a4b7038d5e42d5641548a) | Last maintenance build. [Actions run #42](https://github.com/DamienZCollins/UniXNU-sheng/actions/runs/52995597277) produced an encrypted boot package and three desktop archives. Package verification passed. The final image was never tested on the tablet. |
-| [`dev` · cdaeac9](https://github.com/DamienZCollins/UniXNU-sheng/tree/cdaeac96b9547a5054bab72a54c3e75ce18041eb/ota) | Experimental signed desktop and kernel updates. The offline suite passed 241 tests on Linux. The OTA firmware, helper and kernel have not been built or tested on the tablet. |
+| [Build #42 · `dbe4e1f`](https://github.com/DamienZCollins/UniXNU-sheng/tree/dbe4e1f89e8e4761fa3a4b7038d5e42d5641548a) | Last maintenance build. [Actions run #42](https://github.com/DamienZCollins/UniXNU-sheng/actions/runs/52995597277) produced an encrypted boot package and three desktop archives. Package verification passed. The final image was never tested on the tablet. |
+| [OTA · `cdaeac9`](https://github.com/DamienZCollins/UniXNU-sheng/tree/cdaeac96b9547a5054bab72a54c3e75ce18041eb/ota) | Experimental signed desktop and kernel updates. The offline suite passed 241 tests on Linux. The OTA firmware, helper and kernel have not been built or tested on the tablet. |
 | [Upstream v1.1.2](https://github.com/UniXNU/UniXNU-sheng/releases/tag/v1.1.2) | Common starting point. The [integration notes](reports/8gb-macos-integration.md) credit earlier community work. |
 
 ## Code and tools

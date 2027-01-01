@@ -1,5 +1,5 @@
 name: sheng-8gb
-# Only main may produce stable artifacts. Development is isolated on dev.
+# Manual maintenance builds use main. The experimental OTA profile stays opt-in and outside this workflow.
 on:
   workflow_dispatch:
     inputs:

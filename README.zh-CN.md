@@ -22,10 +22,12 @@
 
 ## 版本和验证范围
 
+`main` 已合入原 `dev` 的 [OTA 实验源码](ota/README.md)和两项平板仓库修复。保留两条修复分支供上游审查。下表记录的是原构建与测试对应的提交。普通打包流程仍然关闭 OTA。
+
 | 分支或版本 | 保留内容 |
 | --- | --- |
-| [`main` · dbe4e1f](https://github.com/DamienZCollins/UniXNU-sheng/tree/dbe4e1f89e8e4761fa3a4b7038d5e42d5641548a) | 最后一次维护构建。[GitHub Actions #42](https://github.com/DamienZCollins/UniXNU-sheng/actions/runs/52995597277) 已生成加密启动包、Desk、Power 和 Tools。包校验通过，最终镜像未上机验收。 |
-| [`dev` · cdaeac9](https://github.com/DamienZCollins/UniXNU-sheng/tree/cdaeac96b9547a5054bab72a54c3e75ce18041eb/ota) | 桌面和内核签名更新、备用区试启动及回退实验。Linux 环境完成 241 项离线测试，没有构建 OTA 版固件、内核或管理员辅助程序，也未做真机升级。 |
+| [构建 #42 · `dbe4e1f`](https://github.com/DamienZCollins/UniXNU-sheng/tree/dbe4e1f89e8e4761fa3a4b7038d5e42d5641548a) | 最后一次维护构建。[GitHub Actions #42](https://github.com/DamienZCollins/UniXNU-sheng/actions/runs/52995597277) 已生成加密启动包、Desk、Power 和 Tools。包校验通过，最终镜像未上机验收。 |
+| [OTA · `cdaeac9`](https://github.com/DamienZCollins/UniXNU-sheng/tree/cdaeac96b9547a5054bab72a54c3e75ce18041eb/ota) | 桌面和内核签名更新、备用区试启动及回退实验。Linux 环境完成 241 项离线测试，没有构建 OTA 版固件、内核或管理员辅助程序，也未做真机升级。 |
 | [上游 v1.1.2](https://github.com/UniXNU/UniXNU-sheng/releases/tag/v1.1.2) | 共同基线。[早期整合说明](reports/8gb-macos-integration.md)列出了移植的社区贡献及原作者。 |
 
 ## 主要改动
