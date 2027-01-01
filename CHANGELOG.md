@@ -1,12 +1,12 @@
-# 维护分支变更记录
+# 版本与贡献记录
 
-稳定版维护于 `main`，进行中的工作在 `dev`。构建步骤和操作边界见 [FORK.md](FORK.md)。上游功能移植的原始记录见 [8 GB 整合说明](reports/8gb-macos-integration.md)。
+[项目概览](README.zh-CN.md) · [维护版技术记录](FORK.md) · [早期社区改动来源](reports/8gb-macos-integration.md)
 
-## 2027-01-01 · 稳定镜像与独立 OTA 研发
+## 2027-01-01 · 停止日常维护
 
-- 稳定版 [构建 #42](https://github.com/DamienZCollins/UniXNU-sheng/actions/runs/52995597277) 已通过。修复 macOS 长公钥检查与缺少可选驱动时的宿主测试链接，保留全部 39 项维护检查。桌面任务单独重跑成功。
-- `dev` 增加[手动 OTA](ota/README.md)。桌面工具可以单独更新，内核候选经签名、版本、原始安装和电源检查后才可暂存。未确认两次后，在下次启动时选择可验证的回退版本。
-- 内核更新需要独立的引导底座和初次激活。底座、存储交接、恢复组合键及真实试启动仍待单独构建和实机验证。OTA 不会给物理启动槽置成功位，也不会自动重启平板。
+- 保留 [构建 #42](https://github.com/DamienZCollins/UniXNU-sheng/actions/runs/52995597277) 对应的 8 GB 维护源码和[实验性 OTA 源码](https://github.com/DamienZCollins/UniXNU-sheng/tree/cdaeac96b9547a5054bab72a54c3e75ce18041eb/ota)。维护版通过构建及包校验，OTA 只有离线检查。两者均未完成最终实机验收。
+- 三项独立修复已提交上游，详见[上游贡献](README.zh-CN.md#已提交上游的修复)。各 PR 的变动以对应的审查分支为准。
+- 保留原有代码、贡献者记录和测试资料供查阅，不再安排常规发版。
 
 ## 2026-12-31 · 8 GB 维护源码与分项验收
 

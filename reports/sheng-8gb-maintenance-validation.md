@@ -5,6 +5,10 @@ This report covers Xiaomi Pad 6S Pro 12.4, SM8550, an existing single-system mac
 pages. The 256 GB storage checks are deliberately narrower than the upstream
 product matrix. Confirm the actual table and active slot separately.
 
+## Final build record
+
+[Run 42](https://github.com/DamienZCollins/UniXNU-sheng/actions/runs/52995597277) built revision `dbe4e1f` after the host checks below. The encrypted 8 GiB package passed local verification of its image, menu, revision and installation inputs. The separately delivered application archives also passed local inspection. The final image was never booted on the tablet. The table preserves the earlier host-test scope.
+
 ## What was checked
 
 | Evidence | Result | What remains |

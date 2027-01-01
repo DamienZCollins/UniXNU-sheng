@@ -1,22 +1,16 @@
-# sheng 的 8 GB 单 macOS 维护分支
+# 小米平板 6S Pro 8 GB · 维护版技术记录
 
-这里只维护已安装 macOS 27.3（26C5035r）的小米平板 6S Pro 12.4，代号 `sheng`。日常只选 **Boot**。首次安装、多系统和其他内存型号不在这个分支的构建范围内。
+**2027 年 1 月 1 日已停止日常维护。** 本文记录旧版单 macOS 系统的构建和验收流程。它依赖原安装的 Data 种子和原始分区布局。请勿在安卓、双系统或其他设备上运行本文的写入和恢复操作。
 
-[建议开发顺序与验收条件](reports/8gb-development-order.md) · [本轮验证范围](reports/sheng-8gb-maintenance-validation.md) · [变更记录](CHANGELOG.md) · [历史 PR 与 issue 审查](reports/upstream-review-20261231.md) · [上游项目](https://github.com/UniXNU/UniXNU-sheng)
+[项目概览](README.zh-CN.md) · [原开发计划与验收条件](reports/8gb-development-order.md) · [主机验证](reports/sheng-8gb-maintenance-validation.md) · [版本历史](CHANGELOG.md) · [社区改动来源](reports/8gb-macos-integration.md)
 
-## 稳定版与 OTA 研发版
+## 版本范围
 
-稳定版 [`main` 的构建 #42](https://github.com/DamienZCollins/UniXNU-sheng/actions/runs/52995597277) 对应 `dbe4e1f`。8 GB 镜像和桌面三件套都已通过云端构建。该镜像没有 OTA 引导模块。成功出包与真实冷启动、无线连接、账户和触控笔验收分开记录。
-
-研发版 `dev` 的 [OTA 说明](ota/README.md)涵盖[桌面更新](tools/sheng-ota/desktop.zh-CN.md)、[内核首次启用](ota/BOOTSTRAP.md)和[发布工具](tools/sheng-ota/README.md)。日常板端更新只替换已签名的启动载荷。首次启用要另行准备经过验证的固定引导镜像、外部备份和独立恢复环境。现有 `2a3fb9c` 或本次稳定版都不能直接进入内核暂存流程。当前只完成了离线模拟和源码检查。
-
-## 与上游的差异
-
-| 项目 | 维护方式 |
+| 项目 | 最后保留的内容 |
 | --- | --- |
-| `main` | 8 GB 稳定版。当前以 `e164219` 的设备、驱动、工具和维护脚本为基线，手动触发云构建。 |
-| `dev` | 板端更新及其他研发。稳定工作流拒绝此分支。上游通过 `upstream/main` 单独追踪。 |
-| 原维护分支（已合并删除） | 从 `2a3fb9c` 到 `e164219` 的历史已保留在 `main` 和 `dev`。包含 AKS 默认参数、只读诊断、温控保护和 A/B 恢复工具。 |
+| `main` | [构建 #42](https://github.com/DamienZCollins/UniXNU-sheng/actions/runs/52995597277) 对应 `dbe4e1f`。8 GB 启动包和桌面三件套已构建及校验，最终镜像未在平板上运行。 |
+| `dev` | [实验性 OTA 源码](https://github.com/DamienZCollins/UniXNU-sheng/tree/cdaeac96b9547a5054bab72a54c3e75ce18041eb/ota) 保留桌面更新和内核试启动方案。只有离线测试结果，没有可安装的 OTA 版本。 |
+| 原维护分支（已合并删除） | 从 `2a3fb9c` 到 `e164219` 的历史已保留。包含 AKS 默认参数、只读诊断、温控保护和 A/B 恢复工具。 |
 | 温控分支（已删除） | 两笔提交已合入 `d1648bd`，可从该提交追溯实验历史。 |
 | 构建目标 | 8 GB RAM，16 KiB CPU 页，4 KiB GPU 页，NativeMetal。固定配套源码，见 [companion-pins.toml](configs/companion-pins.toml)、`feeds.toml` 和 `unixnu.lock`。 |
 | 已安装系统 | 沿用安装时的原始 Data 种子。默认 `aks-sls=3 aks-keybag=1 aks-data-identity=1`。不重新生成种子，不改身份。 |
@@ -30,7 +24,7 @@
 | RC1 | 复用上行的内核和固件，以 `6e91b2f` 的参数重打包，移除初始化菜单。 | 一次临时启动到桌面。 |
 | `d1648bd` | 保留 RC1 的启动参数，合入接口温度缺样保护、Sheng Power、充电诊断和帧日志解析修正。 | 主机测试。 |
 | `14c2eed` | 加固睡眠取消、限流回包、过期数据和 Wi-Fi 扫描，增加内核版本标识、构建记录和槽位只读检查。 | 主机测试。 |
-| 本轮维护源码 | 接入开放网切换修复、M80p 触控笔试验、旋转与色温、外接显示回退、录放分离、相机、底层热保护、Apple 服务分层诊断和 A/B 一次性修复。 | 主机模拟与历史输入核对。新代码尚未完整编译或实机验收。复现 RC1 不会带入新驱动。 |
+| 最后的维护构建 `dbe4e1f` | 接入开放网切换修复、M80p 触控笔试验、旋转与色温、外接显示回退、录放分离、相机、底层热保护、Apple 服务分层诊断和 A/B 一次性修复。 | 云端构建及本地包校验成功。真机验收未完成。复现 RC1 不会带入新驱动。 |
 
 早期 14 项适配分为外接显示与面板（#247、#301、#302、#316、#332、#371、#380）、按键和无线（#260、#280、#333、#373）、温度读数和构建稳定性（#319、#324、#327）。[原整合说明](reports/8gb-macos-integration.md)列出当时的来源和范围。现在默认仍为 120 Hz 和四层合成。新增 `panel-auto=1` 可选择 60/120 Hz 动态节拍。真实面板状态与桌面新画面速率需分开验收。
 
@@ -125,6 +119,8 @@ python3 scripts/maintenance-boot.py verify ../artifacts/source-candidate/boot-8g
 在已经启动的平板 macOS 终端可只读查询 `sysctl -n kern.unixnu_sheng_build`。新维护内核返回 `sheng/26C5035r/8gb/16k/<完整提交>`，可与 `boot-8gb.json` 的 `kernel_commit` 对照。旧版缺少该接口。RC1 的内核仍是 `2a3fb9c`，不会被标成新编译版本。校验器只为已知摘要的旧 RC1 允许缺少 JSON。
 
 ### GitHub Actions
+
+以下为历史发布流程。临时交接输入和机密已移除，仓库不提供个人安装材料。公开源码本身不足以重建原安装的启动包。
 
 稳定打包只接受 `main` 上的手动请求。默认选择 `tools`。研发版不参与此工作流。
 
