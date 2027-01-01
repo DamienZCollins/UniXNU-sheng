@@ -1,154 +1,44 @@
-# UniXNU sheng
+# UniXNU-sheng · Xiaomi Pad 6S Pro 12.4
 
-[中文](README.zh-CN.md)
+[简体中文](README.zh-CN.md) · [Upstream](https://github.com/UniXNU/UniXNU-sheng) · [Validation](reports/sheng-8gb-maintenance-validation.md) · [Change log](CHANGELOG.md)
 
-> This branch maintains an existing 8 GB macOS installation. Use the [maintenance guide](FORK.md) and the [validation plan](reports/8gb-development-order.md).
-> The general setup and device status below describe upstream. Skip the first-install, Data initialization and flashing steps on an installed tablet.
+**已停止维护。** 本仓库保留小米平板 6S Pro 8+256 的 macOS 适配源码和测试记录。没有通用刷机包。安卓和双系统用户请勿使用本仓库的单系统分区工具。
 
-Part of [UniXNU](https://github.com/UniXNU/UniXNU). Xiaomi Pad 6S Pro 12.4 (`sheng`, SM8550), based on [UniXNU-sm8550-common](https://github.com/UniXNU/UniXNU-sm8550-common).
+This fork preserves the work for an existing macOS installation on the **8 GB / 256 GB** Xiaomi Pad 6S Pro (`sheng`, Snapdragon 8 Gen 2). It targets macOS 27.3 build `26C5035r` with 16 KiB CPU pages and NativeMetal. **Active development ended on 1 January 2027.** For current device support, follow [UniXNU-sheng](https://github.com/UniXNU/UniXNU-sheng).
 
-Target: **macOS 27.3 (`26C5035r`)** (16K CPU / 4K GPU hybrid, `NativeMetal`).
-iPadOS (`27` / `26` / `17`) is unmaintained and untested recently.
+> **Storage warning**
+>
+> The maintenance image expects macOS in `userdata` and the original installation seed. Writing a single-system root image there erases Android data. This repository offers no fresh installer, dual-boot image or public update feed.
 
-## Status (macOS 27.3)
+## Fixes submitted upstream
 
-| Feature | Status | Details |
-| --- | --- | --- |
-| CPU | ✅ Working | SM8550 8-core, 16K/4K hybrid, Edge, DVFS, DDR BCM, thermal |
-| GPU | ✅ Working | Adreno 740 (`NativeMetal`), DCVS, LLCC |
-| Internal Display | ✅ Working | 120 Hz dual-DSI, DPU 9.0 4-layer scanout, UBWC 4.0, HW VSync, backlight |
-| External Display | ✅ Working | USB-C DP Alt-Mode, DPU 9.0 UBWC 4.0, HW VSync, hotplug |
-| Video Decode | ✅ Working | `QcomIris` + VideoToolbox HW decode (H.264 / HEVC / VP9 / AV1) |
-| Storage | ✅ Working | Native UFS root, persistent APFS Data |
-| Touch | ✅ Working | Novatek SPI touch, palm rejection, wake recovery |
-| Keyboard & Input | ✅ Working | Pogo cover, trackpad, backlight, lid Hall, USB/BT keyboards & mice |
-| USB-C & OTG | ✅ Working | DWC3 Device + xHCI Host/OTG (drives, docks, hubs), UCSI, PS5169 |
-| Wi-Fi & Net | ✅ Working | WCN7850 2.4/5 GHz, AWDL, USB Ethernet |
-| AirDrop | ✅ Working | Everyone only |
-| Bluetooth | ✅ Working | WCN7850 HCI, audio & HID |
-| Audio & Mic | ✅ Working | 8-speaker Dolby/CS35L43 HAL, 4-mic SoundWire |
-| Battery & Charge | ✅ Working | Dual-gauge, PD/MiPPS, official thermal & bypass, pogo coordination |
-| Sleep & Wake | ✅ Working | Display standby, lid/power-button sleep & wake, core PSCI wait |
-| Ambient Light | ✅ Working | QMI/SNS ALS auto-brightness |
-| Touch ID | ✅ Working | Native Touch ID (FPC1020 + `NativeTouchID` / `sheng-biometricd`, auto TA extraction) |
-| Buttons & LED | ✅ Working | Power/volume keys, status LED |
-| Camera | ✅ Working | Virtual UVC 1.1. The 27.3 build probes physical sensors by default. `cam=0` disables the probe. |
-| Apple Services | ✅ Working | Apple ID / iCloud, Mac App Store, AirPlay, Apple Music |
+Each patch is independent of this fork's installation profile. The linked pull requests track review and merge status.
 
-### Checking internal display layers
+| Area | What the patch addresses |
+| --- | --- |
+| [Fingerprint packaging · #411](https://github.com/UniXNU/UniXNU-sheng/pull/411) | A clean build can prepare the runtime before the FPC and KeyMint firmware files are available. |
+| [USB-C charging · #412](https://github.com/UniXNU/UniXNU-sheng/pull/412) | A missing connector temperature reading can release a previously triggered current limit. |
+| [Wi-Fi · Ath12kWifi #36](https://github.com/UniXNU/Ath12kWifi/pull/36) | A previously selected WPA protocol can survive a switch to an open network and cause association to fail. |
 
-On macOS 27.3 (`26C5035r`), take two snapshots with
-`sysctl -n kern.unixnu_disp_diag` during native video playback on the internal
-panel. Compare the `[dpu9 layers]` **latched** counters for 0 through 4 layers.
-Four layers are enabled by default (dedicated cursor in slot 3). The compositor can combine several windows into one surface.
+## Versions and verification
 
-The `[dpu9 motion]` row counts successful submissions. `flip` updates addresses,
-`cursor` moves a pointer, `combined` moves the dedicated cursor and switches
-desktop buffers in one flush, `video` moves a video plane, and `full` programs
-the entire route. `split_crop` and `fallback` are subsets. A submission can
-still be waiting for the panel. Check the latched counters separately.
+| Source | Scope and evidence |
+| --- | --- |
+| [`main` · dbe4e1f](https://github.com/DamienZCollins/UniXNU-sheng/tree/dbe4e1f89e8e4761fa3a4b7038d5e42d5641548a) | Last maintenance build. [Actions run #42](https://github.com/DamienZCollins/UniXNU-sheng/actions/runs/52995597277) produced an encrypted boot package and three desktop archives. Package verification passed. The final image was never tested on the tablet. |
+| [`dev` · cdaeac9](https://github.com/DamienZCollins/UniXNU-sheng/tree/cdaeac96b9547a5054bab72a54c3e75ce18041eb/ota) | Experimental signed desktop and kernel updates. The offline suite passed 241 tests on Linux. The OTA firmware, helper and kernel have not been built or tested on the tablet. |
+| [Upstream v1.1.2](https://github.com/UniXNU/UniXNU-sheng/releases/tag/v1.1.2) | Common starting point. The [integration notes](reports/8gb-macos-integration.md) credit earlier community work. |
 
-The `[dpu9 video]` row counts video submissions and transitions off video.
-After a flush, `done` requires the CTL bits to clear and both DSI links to
-advance. `wait_left` and `wait_right` count submissions that waited on one
-link. `catchup` counts cases where the slower link caught up while its peer
-stayed still. Check `superseded` when a stop replaces a pending flush.
+## Code and tools
 
-The sheng builder stages its own frontend for the pinned GopFramebuffer
-`9c23b508` on `26C5035r`. It verifies the two source files before patching
-build copies. When updating the pin, review the patch and both sets of
-hashes in `scripts/sheng_dpu9_frontend.py`. The iPadOS build keeps the
-shared frontend. Use `dpu-layers=1` for a single-layer comparison.
+- **Connectivity and input** · [Open Wi-Fi analysis](reports/sheng-open-wifi-26C5035r.md), Bluetooth keyboard readiness, cover key mapping, display wake and an optional [Focus Pen M80p driver](tools/sheng-pen/README.md).
+- **Display and media** · [Rotation and ambient color](tools/sheng-rotation/README.md), 60/120 Hz trials, external display recovery, [separate speaker and microphone devices](tools/sheng-audio/README.md), camera recovery and [rear light controls](tools/sheng-torch/README.md).
+- **Power and diagnostics** · Charging and thermal policy, [sleep measurements](tools/sheng-sleep/README.md), [Apple service checks](tools/sheng-apple/README.md) and [A/B recovery evidence](tools/sheng-slots/README.md).
+- **Desktop** · [Sheng Desk](tools/sheng-desk/README.md) integrates the menu bar, [on-screen keyboard](tools/sheng-osk/README.md) and [Sheng Power](tools/sheng-power/README.md). These are separate user applications.
 
-**Device retest pending.** With screen capture and mirroring off, play two
-distinct native videos side by side, then in picture-in-picture, and move the
-pointer. Compare the counters over each interval.
+The standard build keeps 120 Hz and hardware decoding. Pen input, adaptive refresh and other [single-option trials](tools/sheng-recovery/README.md) require separate selection. [8-bit video encoding](tools/sheng-video/README.md) needs a separate build. DisplayPort audio playback, chip-level deep sleep and hardware virtualization remain unverified or incomplete.
 
-- `[planes in]` shows which slots received new surfaces and how many YUV
-  requests were accepted. An unchanged YUV count can mean the application
-  or compositor already combined the videos.
-- `[planes out] desktop_pair_cursor` increases only on a confirmed frame
-  with a panel-sized RGB layer, two distinct video backings and a small top
-  RGB plane on slot 3. `active=f yuv=6` is one possible layout. These masks
-  describe the last confirmed frame.
-- `[video store]` counts fenced CPU writeback for updated NV12 and P010
-  planes. Check for increases in `fail` or `stale` and watch `max_us` on
-  high-resolution video.
+## For readers and maintainers
 
-On sheng, save a sample before and after each scene. Keep these files
-private. The first line contains a boot identifier.
+Start with the [maintenance notes](FORK.md), [device record](porting.toml) and [pinned companion revisions](configs/companion-pins.toml). The build history documents previous work. There is no scheduled release or support commitment. Never post private installation seeds, decrypted boot packages, credentials or device backups.
 
-```sh
-(sysctl kern.bootsessionuuid && sysctl -n kern.unixnu_disp_diag) > before.txt
-# Exercise the scene, then run the second capture.
-(sysctl kern.bootsessionuuid && sysctl -n kern.unixnu_disp_diag) > after.txt
-```
-
-On the host, run `python3 scripts/read-dpu9-frames.py before.txt after.txt`.
-Exit 0 requires increases in `latched4`, `four_dual` and `desktop_pair_cursor`.
-Exit 1 means the interval did not establish that combination. Exit 2 means
-the samples cannot be compared. Check `store_fail`, `stale` and the visible
-picture even when the counters confirm the layer combination.
-
-Run the host checks from this repository with the pinned companion
-checkouts in sibling directories. Pass `--gop` and `--kit` to the frontend
-check for other checkout locations.
-
-```sh
-python3 scripts/check-sheng-dpu9-frontend-host.py
-python3 scripts/check-dpu9-planar-host.py
-python3 scripts/check-plane-diag-host.py
-python3 scripts/check-dpu9-video-diag-host.py
-python3 scripts/check-vmm-hide-policy-host.py
-python3 scripts/check-sheng-dp-host.py
-```
-
-## Setup, CI Build, and Flashing
-
-### 1. Fork and Select Release
-
-Fork [UniXNU/UniXNU-sheng](https://github.com/UniXNU/UniXNU-sheng). Run CI from the latest Release tag or `main`.
-
-> **Note**: [configs/companion-pins.toml](configs/companion-pins.toml) pins `UniXNU`, `NativeMetal`, and `uefi-sheng` automatically, so leave `unixnu_ref` and `nativemetal_ref` empty.
-
-### 2. Account, Seed, and Data Size
-
-- **Username / Password**: Default admin is `unixnu` (auto-login, OOBE skipped). Set GitHub Secret `UNIXNU_LAB_PASSWORD` (defaults to `password`; change after login). Local builds accept `--user NAME:PASSWORD` in `make-macos-data-seed.py`.
-- **Seed (optional)**: Input `unique_chip_id` or Secret `UNIXNU_UNIQUE_CHIP_ID` (8 hex digits, default `00000001`). Fresh Data initialization (`aks-data-identity=2`) generates a unique AKS ID per device, while normal boots/upgrades default to `aks-data-identity=1` to preserve existing keychains and Apple ID logins; a custom seed also sets unique Wi-Fi/BT MACs.
-- **Data Size (`data_size_gib`)**: Default `210` GiB (`215` GiB on iPadOS 27). Set `data_size_gib` for dual-boot or partitions under 210 GiB (used when `init_data=true`).
-
-### 3. Optional Proprietary Files
-
-- **Apple Music FairPlay (optional)**: Works via `MusicBridge` (EME) out of the box. For native FairPlay, extract `libCoreFP.so`, `libFPDIFor3P.so`, `libCoreADI.so`, `libCoreLSKD.so`, and `libstoreapi.so` from an `arm64-v8a` Android Apple Music APK to `/private/var/db/unixnu-corefp/lib/` on the tablet and reload `org.unixnu.corefp-helper`.
-
-### 4. Official Apple IPSW and Root Image (First Install)
-
-1. Download Apple's `UniversalMac_27.3_26C5035r_Restore.ipsw` (URL in `UniXNU/profiles/os/macos-27.3-26C5035r/profile.toml`).
-2. Partition per the [dual-system guide](https://unixnu.com/porting/dual-system-partition) (or dedicate `userdata`).
-3. Check out `UniXNU` at the commit pinned in `configs/companion-pins.toml` and build `userdata-root.img`:
-
-```sh
-./unixnu build userdata -D ../UniXNU-sheng --os macos-27 --ipsw /path/to/UniversalMac_27.3_26C5035r_Restore.ipsw --dry-run
-./unixnu build userdata -D ../UniXNU-sheng --os macos-27 --ipsw /path/to/UniversalMac_27.3_26C5035r_Restore.ipsw
-```
-
-### 5. Run CI
-
-In your fork: **Actions -> `package` -> Run workflow**, pick the latest Release tag or `main`, leave `unixnu_ref` and `nativemetal_ref` empty (pinned automatically by `configs/companion-pins.toml`), and set `os=macos`, `page_size=16k`, `ram` (`8gb`/`12gb`/`16gb`/`all`), `init_data=true`, and `data_size_gib` if needed. Download `images-macos-16k-*` (and optionally back up `installation-seed-macos-16k`).
-
-### 6. Flash (Match RAM SKU)
-
-```sh
-# First install: flash root image
-fastboot flash userdata out/sheng/macos-27.3-26C5035r/sheng_macos/userdata/userdata-root.img
-fastboot reboot bootloader
-
-# Pick boot-8gb.img / boot-12gb.img / boot-16gb.img matching your RAM SKU
-fastboot boot boot-8gb.img
-# Or flash active slot (boot_a / boot_b)
-fastboot flash boot_a boot-8gb.img
-```
-
-## Record and License
-
-See [porting.toml](porting.toml) for subsystem records. Licensed under [BSD-2-Clause-Patent](LICENSE).
+Thanks to the [UniXNU project](https://github.com/UniXNU/UniXNU) and the sheng driver, firmware and community contributors. See the [BSD-2-Clause-Patent license](LICENSE) and the notices in individual source files.
