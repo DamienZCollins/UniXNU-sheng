@@ -1,0 +1,19 @@
+{
+  "core/scripts/unixnu/boot_template.py": "d0462834b0b0919e0181c7c285c9cacad87975e599e7b7b289021fb62e054152",
+  "core/package/UniXNUPkg/Application/UniXNU/UniXNU.inf": "8afae643b8f99a923e9c89ed371538f15895ab974a639e894da9a36f7fc5efad",
+  "uefi/Platforms/Xiaomi/shengPkg/sheng.fdf": "0554c765ff1ec5d2989ba006818b30c5ef61aa6a559990fb511cfa849235af32",
+  "uefi/Platforms/Xiaomi/shengPkg/Drivers/ShengKeyInputDxe/ShengSpmiKeys.h": "5d5dce1b7352407a8b565ca73c3d848257a380d967354708353bd4c05e835128",
+  "core/scripts/unixnu/tree.py": "4d06a44b5f195e05335c10ce7a0e01cbf0da1b9f79f49dcafc3581978067e151",
+  "core/scripts/unixnu/cli.py": "4520c14b94137ef637a9178468f950d6ed079ebcc903e7f9dee79c957ff07a0b",
+  "core/scripts/unixnu/firmware.py": "035611483f5dbb1aacf6b3525bcfbd20147d4fcb7e79db6d97904d056e2d4449",
+  "core/scripts/build-sheng-source-storage.py": "ba566a8614adb95449ad116ce18cc170e73d19f25b0dbec7fe2d8df1c5e7300a",
+  "core/package/UniXNUPkg/Driver/UniXNURamDiskDxe/UniXNURamDiskDxe.c": "22398430f7fc3509dc04f2c30b86249de54868158498980590428f5965fbb919",
+  "core/package/UniXNUPkg/Driver/UniXNURamDiskDxe/UniXNURamDiskDxe.inf": "844b6538f609a43a4f3ec5c8f927feb13f588854054eb6a4f13a855653dbb76f",
+  "core/package/UniXNUPkg/Library/UniXNULib/Boot.c": "674f34b0ea51b7a077e79a130c8f85d41638160fbaf7238dd120fd888222b6d3",
+  "core/drivers/ArmCpu/ArmCpu.cpp": "96300386eca49befa23fb8690e7adf7b0c4469a8283716155a45aa1a658fb842",
+  "core/scripts/build-arm-driver.py": "bf3cbcf7de988a611f43994f2ef39805fa90ded9aebcb4f27e5348a301863fd5",
+  "uefi/Platforms/Xiaomi/shengPkg/Library/MemoryMapLib/MemoryMapLib.c": "9bcab54a47cb95b964c59e0920853c2545de13fc1c8deedd5a0fb19355aee1fd",
+  "uefi/Platforms/Xiaomi/shengPkg/Include/APRIORI.inc": "19a764609fee858b0f0b8719b236d6874bc685a4bee9e3daf0c85cda04c86c09",
+  "uefi/Platforms/Xiaomi/shengPkg/sheng.dsc": "2c90727e7dd72a39af6b764eb0b4ed2de602d79fe6da088f27c8e5318d4a4646",
+  "uefi/Platforms/Xiaomi/shengPkg/Include/DXE.inc": "40fb44d2f81f640533348468a7d71c7fcad26a314aac585922b5f389dd3fddfc"
+}

@@ -12,8 +12,6 @@ import struct
 import subprocess
 import tempfile
 import tomllib
-import urllib.parse
-import urllib.request
 import zipfile
 import zlib
 
@@ -48,8 +46,6 @@ METAL = 'GPUBundles/NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal'
 RUNTIME_FILES = {WIFI, WIFI_JOB, WIFI_CONF, AUDIO, METAL}
 INSTALLED = {'supplicant': WIFI, 'launchd': WIFI_JOB, 'config': WIFI_CONF, 'audio': AUDIO, 'metal': METAL}
 ARGS_SHA = 'aabcc4cc4df27a3ed8121e576f9480867b18b09f68de3277b968bba5deefc3b4'
-FORK = 'DamienZCollins/UniXNU-sheng'
-BRANCH = 'sheng-8g-v112-aks-defaults-20261231'
 
 
 def require(test, message):
@@ -223,6 +219,10 @@ def inspect_files(fs, details=None):
                                 'Invalid maintenance feature marker')
                         details['encoder'] = variants[0] == b'1'
                         details['runtime'] = {}
+                        if b'sheng-ota-boot/' in blob or b'sheng-ota-floor/' in blob:
+                            require(not details['encoder'] and blob.count(b'sheng-ota-boot/') == 1 and
+                                    blob.count(b'sheng-ota-floor/') == 1, 'Invalid OTA profile markers')
+                            details['ota'] = True
         if path == KERNEL + '.gpuaddon':
             runtime = details.get('runtime') if details is not None else None
             check_addon(blob, read_record(ROOT / 'firmware/fingerprint/manifest.json'), runtime)
@@ -324,18 +324,72 @@ def check_features(details, display, wifi, requested):
         require(wifi['files'][file] == details['runtime'][name], 'Wi-Fi runtime differs from its source report')
 
 
+def ota_transport_sha256(prefix, dtb):
+    """Bind the complete fixed shim, FD and device tree, excluding only ImageSize."""
+    require(type(prefix) is bytes and len(prefix)>=64 and type(dtb) is bytes and len(dtb)>=40,
+            'Missing fixed OTA boot components')
+    normalized = prefix[:16] + bytes(8) + prefix[24:]
+    return digest(b'sheng-ota-transport/v1\0' + struct.pack('<QQ', len(normalized), len(dtb)) +
+                  normalized + dtb)
+
+
+def verify_ota_profile(kernel, enabled, encoder):
+    marker = b'sheng-ota-boot/'
+    floor_marker = b'sheng-ota-floor/'
+    if not enabled:
+        require(marker not in kernel and floor_marker not in kernel,
+                'OTA kernel cannot be published as an ordinary maintenance build')
+        return
+    owner = os.environ.get('SHENG_OTA_OWNER','')
+    floor = os.environ.get('SHENG_OTA_FLOOR','')
+    require(not encoder and re.fullmatch('[a-f0-9]{64}',owner) and owner != '0'*64 and
+            re.fullmatch('0|[1-9][0-9]{0,15}',floor) and int(floor)<2**53-1 and
+            kernel.count(marker)==1 and marker+b'v1/'+owner.encode()+b'\0' in kernel and
+            kernel.count(floor_marker)==1 and floor_marker+b'v1/'+floor.encode()+b'\0' in kernel,
+            'Missing reviewed OTA kernel, incorrect owner or floor, or unexpected encoder variant')
+
+
+def verify_ota_firmware(fd, loader_pe):
+    """Read the actual DXE and boot manager from the selected compressed FV."""
+    owner = os.environ.get('SHENG_OTA_OWNER','')
+    floor = os.environ.get('SHENG_OTA_FLOOR','')
+    require(re.fullmatch('[a-f0-9]{64}',owner) and re.fullmatch('0|[1-9][0-9]{0,15}',floor),
+            'Missing OTA firmware identity')
+    marker = b'sheng-ota-dxe/v1/' + owner.encode() + b'/' + floor.encode() + b'\0'
+    for guid in ('75ca63ad-fbae-4a06-92a0-f937c671251d', '9b665204-a133-47a2-9396-9e2b370a4e25'):
+        pe = loader_pe(fd, guid)
+        require(pe[:2]==b'MZ' and marker in pe and
+                pe.count(b'sheng-ota-dxe/')==pe.count(marker),
+                'Missing OTA selector or mixed firmware owner and release floor')
+
+
 def verify_source(work, image, shim, dtb, raw, hashes, commit, details):
     require(commit != OLD_COMMIT and commit == os.environ.get('SHENG_MAINTENANCE_COMMIT'),
             'Missing or unexpected maintenance build ID')
     require(commit == subprocess.check_output(['git', '-C', ROOT, 'rev-parse', 'HEAD'], text=True).strip(),
             'Device revision changed during the build')
     board = tomllib.loads((ROOT / 'board.toml').read_text(encoding='utf-8'))
-    fd = ROOT.parent / 'uefi-sheng' / board['firmware']['fd'].format(target='DEBUG')
+    ota_root = os.environ.get('SHENG_OTA_WORK')
+    companion = ROOT.parent
+    if ota_root:
+        companion = Path(ota_root).resolve(strict=True)
+        require(work.resolve()==companion/'out/sheng/macos-27.3-26C5035r/sheng_macos' and
+                (companion/'owner.sha256').read_text().strip()==os.environ.get('SHENG_OTA_OWNER'),
+                'Unexpected OTA provenance')
+    fd = companion / 'uefi-sheng' / board['firmware']['fd'].format(target='DEBUG')
     reports = [work / 'boot/boot.json', work / 'payload/payload.json', work / 'package.manifest.json',
                fd.parents[1] / '.unixnu-defines.json']
     boot, payload, release, defines = (read_record(p) for p in reports)
     require(digest(fd.read_bytes()) == boot['fd_sha256'], 'Built firmware differs from its report')
     check_reports(boot, payload, release, defines, image, shim, dtb, raw, hashes)
+    if ota_root:
+        import sys
+        scripts = ROOT.parent / 'UniXNU/scripts'
+        sys.path.insert(0, str(scripts))
+        from unixnu import boot_template
+        require(Path(boot_template.__file__).resolve()==(scripts/'unixnu/boot_template.py').resolve(),
+                'Unexpected firmware reader')
+        verify_ota_firmware(shim[boot['shim_bytes']:], boot_template.loader_pe)
     display = read_record(work / 'tree/build/native-legacy-display/build-report.json')
     wifi = read_record(work / 'runtime/wifi-service.json')
     check_features(details, display, wifi, os.environ.get('UNIXNU_QCOM_IRIS_ENABLE_ENCODER', '0'))
@@ -344,7 +398,9 @@ def verify_source(work, image, shim, dtb, raw, hashes, commit, details):
     import runpy
     check = runpy.run_path(str(ROOT / 'scripts/check-sheng-hid-bindings.py'))['check']
     def inspect_board(fs):
-        check(fs.readbytes(KERNEL), ROOT.parent / 'UniXNU', board=True)
+        kernel = fs.readbytes(KERNEL)
+        verify_ota_profile(kernel, bool(ota_root), details['encoder'])
+        check(kernel, ROOT.parent / 'UniXNU', board=True)
         check_board_addon(fs.readbytes(KERNEL + '.gpuaddon'))
     visit_payload(raw, inspect_board)
 
@@ -358,6 +414,8 @@ def repack(image, old, work=None):
     else:
         require(work is not None, 'Source build metadata required')
         verify_source(work, image, shim, dtb, raw, hashes, commit, details)
+        if details.get('ota'):
+            details['ota_transport_sha256'] = ota_transport_sha256(shim, dtb)
     new = maintenance_menu(config, old)
     result = _replace_menu(header, shim, dtb, entries, raw, config, new, hashes, commit)
     verify_menu(new)
@@ -404,6 +462,11 @@ def record(image, config, hashes, commit, details=None):
     if details:
         installed = {key: details['runtime'][name] for key, name in INSTALLED.items()}
         meta.update(schema=2, features=dict(encoder=details['encoder'], installed=installed))
+        if details.get('ota'):
+            transport = details.get('ota_transport_sha256')
+            require(isinstance(transport,str) and re.fullmatch('[0-9a-f]{64}',transport)
+                    and transport != '0'*64 and not details['encoder'], 'Missing OTA transport digest')
+            meta['features']['ota_transport_sha256'] = transport
     return meta
 
 
@@ -417,7 +480,10 @@ def verify(path, expected_commit=None, expected_sha256=None):
     require(path.with_suffix('.img.sha256').read_text(encoding='ascii').strip() == line,
             'SHA256 sidecar mismatch')
     details = {}
-    config, _, hashes, commit = inspect(unpack(image)[-1], details)
+    decoded = unpack(image)
+    config, _, hashes, commit = inspect(decoded[-1], details)
+    if details.get('ota'):
+        details['ota_transport_sha256'] = ota_transport_sha256(decoded[1], decoded[2])
     verify_menu(config)
     if expected_commit is not None:
         require(commit == expected_commit, 'Unexpected kernel source commit')
@@ -431,41 +497,19 @@ def verify(path, expected_commit=None, expected_sha256=None):
     print('Verified boot structure, menu, named payload files, original seed and fingerprint inputs.')
 
 
-def read_original_url(url):
-    # An optional operator-supplied, expiring URL can recover an expired
-    # artifact. Never forward GitHub credentials, print the URL or follow redirects.
-    class Direct(urllib.request.HTTPRedirectHandler):
-        def redirect_request(self, *args, **kwargs):
-            return None
-
-    try:
-        parsed = urllib.parse.urlsplit(url)
-        require(parsed.scheme == 'https' and parsed.hostname and parsed.username is None,
-                'Expected direct HTTPS')
-        with urllib.request.build_opener(Direct).open(url, timeout=90) as response:
-            data = response.read(21844145)
-    except (OSError, ValueError):
-        raise SystemExit('Original seed URL unavailable. Use a private direct HTTPS link.') from None
-    require(digest(data) == SEED_SHA, 'Original seed digest mismatch')
-    return data
-
-
 def fetch_seed(archive):
-    # The historical Actions upload expired. Use its exact local copy or an
-    # explicitly supplied URL. Never search public artifacts for a new seed.
-    if archive is not None:
-        with archive.open('rb') as source:
-            require(hashlib.file_digest(source, 'sha256').hexdigest() == OLD_ARCHIVE,
-                    'Expected the original 2a3fb9c ZIP')
-            source.seek(0)
-            with zipfile.ZipFile(source) as z:
-                require(z.namelist() == [NAME] and z.getinfo(NAME).file_size <= MAX, 'Wrong boot archive')
-                image = z.read(NAME)
-        require(digest(image) == OLD_IMAGE, 'Unexpected original image')
-        return inspect(unpack(image)[-1])[1]
-    require(os.environ.get('GITHUB_REPOSITORY') == FORK and
-            os.environ.get('GITHUB_REF') == 'refs/heads/' + BRANCH, 'Unexpected workflow source')
-    return read_original_url(os.environ.pop('SHENG_SEED_URL', '').strip())
+    # Local restoration only. The stable workflow verifies a separately
+    # encrypted transfer and never supplies the old plaintext URL.
+    require(archive is not None, 'Select the verified original local archive')
+    with archive.open('rb') as source:
+        require(hashlib.file_digest(source, 'sha256').hexdigest() == OLD_ARCHIVE,
+                'Expected the original 2a3fb9c ZIP')
+        source.seek(0)
+        with zipfile.ZipFile(source) as z:
+            require(z.namelist() == [NAME] and z.getinfo(NAME).file_size <= MAX, 'Wrong boot archive')
+            image = z.read(NAME)
+    require(digest(image) == OLD_IMAGE, 'Unexpected original image')
+    return inspect(unpack(image)[-1])[1]
 
 
 def main():

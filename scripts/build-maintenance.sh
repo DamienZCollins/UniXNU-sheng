@@ -2,11 +2,15 @@
 # One source-build entry point for a clean macOS checkout and Actions.
 set -euo pipefail
 umask 077
-[[ $# == 2 || ( $# == 3 && $3 == --encoder ) ]] || {
-  echo 'Usage: bash scripts/build-maintenance.sh ORIGINAL_DATA_DBR NEW_OUTPUT_DIR [--encoder]' >&2
+[[ $# == 2 || ( $# == 3 && $3 == --encoder ) || ( $# == 7 && $3 == --ota-owner ) ]] || {
+  echo 'Usage: bash scripts/build-maintenance.sh ORIGINAL_DATA_DBR NEW_OUTPUT_DIR [--encoder | --ota-owner PUBLIC_KEY PIN FLOOR SOURCES]' >&2
   exit 2
 }
 # Never inherit an opt-in from a developer shell or runner.
+unset SHENG_OTA_WORK SHENG_OTA_OWNER SHENG_OTA_FLOOR UNIXNU_QCOM_IRIS_ENABLE_MAIN10
+if [[ ${3-} == --ota-owner ]]; then
+  [[ "$4" == /* && "$5" =~ ^[a-f0-9]{64}$ && "$6" =~ ^(0|[1-9][0-9]{0,15})$ && "$7" == /* ]] || exit 2
+fi
 export UNIXNU_QCOM_IRIS_ENABLE_ENCODER=0
 if [[ ${3-} == --encoder ]]; then export UNIXNU_QCOM_IRIS_ENABLE_ENCODER=1; fi
 seed=$(python3 -c 'import os,sys;print(os.path.realpath(sys.argv[1]))' "$1")
@@ -48,10 +52,24 @@ export UNIXNU_UNIQUE_CHIP_ID=00000001
 NATIVE_METAL_DIR="$(cd ../NativeMetal && pwd)"
 export NATIVE_METAL_DIR
 export UNIXNU_NATIVEMETAL_DIR="$NATIVE_METAL_DIR"
+uefi=../uefi-sheng
+if [[ ${3-} == --ota-owner ]]; then
+  # Fresh, retained working tree. Keep caches and sensitive intermediates
+  # out of the standard build tree. No default release job sets these.
+  # Let the pinned UEFI checkout set its own reproducible source date.
+  unset SOURCE_DATE_EPOCH
+  python3 -I -B scripts/sheng_ota_sources.py "$7"
+  SHENG_OTA_WORK=$(mktemp -d "$(cd .. && pwd -P)/.sheng-ota-build.XXXXXXXX")
+  python3 -I -B scripts/sheng_ota_overlay.py prepare "$SHENG_OTA_WORK" "$7" "$4" "$5" "$6"
+  export SHENG_OTA_WORK SHENG_OTA_OWNER="$5" SHENG_OTA_FLOOR="$6"
+  export UNIXNU_OUT="$SHENG_OTA_WORK/out"
+  work="$UNIXNU_OUT/sheng/macos-27.3-26C5035r/sheng_macos"
+  uefi="$SHENG_OTA_WORK/uefi-sheng"
+fi
 if [[ -e "$work/runtime/data.dbr" ]]; then
   python3 scripts/maintenance-boot.py check-seed "$work/runtime/data.dbr"
 fi
 bash scripts/package.sh --os macos --page-size 16k --ram 8gb --gpu-backend native \
-  --unixnu ../UniXNU --uefi ../uefi-sheng --data-ramdisk "$seed"
+  --unixnu ../UniXNU --uefi "$uefi" --data-ramdisk "$seed"
 python3 scripts/maintenance-boot.py publish "$work/boot/boot-8gb.img" --out "$dest"
 python3 scripts/maintenance-boot.py verify "$dest/boot-8gb.img" --expected-commit "$SHENG_MAINTENANCE_COMMIT"

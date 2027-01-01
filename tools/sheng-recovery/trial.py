@@ -48,6 +48,14 @@ def menu(config, feature):
     return updated
 
 
+def trial_kernel(kernel):
+    # A fixed OTA loader can select a bank before reading its embedded
+    # menu. Do not let a temporary option consume an OTA boot attempt.
+    require(b'sheng-ota-boot/' not in kernel and b'sheng-ota-floor/' not in kernel,
+            'Use an ordinary maintenance image without the OTA selector for temporary options')
+    require(kernel.count(CATALOG)==1,'Kernel does not advertise this trial catalog')
+
+
 def prepare(image, feature, trusted_commit, trusted_digest):
     require(boot.digest(image) == trusted_digest and trusted_commit != boot.OLD_COMMIT,
             'Only the selected verified source build can be used')
@@ -62,7 +70,7 @@ def prepare(image, feature, trusted_commit, trusted_digest):
             fp.write(raw)
         with PyFatFS(str(volume), read_only=True) as fs:
             kernel = fs.readbytes(boot.KERNEL)
-            require(kernel.count(CATALOG) == 1, 'Kernel does not advertise this trial catalog')
+            trial_kernel(kernel)
             del kernel
     new = menu(config, feature)
     result = boot._replace_menu(header, shim, dtb, chunks, raw, config, new, files, commit)

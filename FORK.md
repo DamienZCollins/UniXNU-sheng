@@ -4,13 +4,19 @@
 
 [建议开发顺序与验收条件](reports/8gb-development-order.md) · [本轮验证范围](reports/sheng-8gb-maintenance-validation.md) · [变更记录](CHANGELOG.md) · [历史 PR 与 issue 审查](reports/upstream-review-20261231.md) · [上游项目](https://github.com/UniXNU/UniXNU-sheng)
 
+## 稳定版与 OTA 研发版
+
+稳定版 [`main` 的构建 #42](https://github.com/DamienZCollins/UniXNU-sheng/actions/runs/52995597277) 对应 `dbe4e1f`。8 GB 镜像和桌面三件套都已通过云端构建。该镜像没有 OTA 引导模块。成功出包与真实冷启动、无线连接、账户和触控笔验收分开记录。
+
+研发版 `dev` 的 [OTA 说明](ota/README.md)涵盖[桌面更新](tools/sheng-ota/desktop.zh-CN.md)、[内核首次启用](ota/BOOTSTRAP.md)和[发布工具](tools/sheng-ota/README.md)。日常板端更新只替换已签名的启动载荷。首次启用要另行准备经过验证的固定引导镜像、外部备份和独立恢复环境。现有 `2a3fb9c` 或本次稳定版都不能直接进入内核暂存流程。当前只完成了离线模拟和源码检查。
+
 ## 与上游的差异
 
 | 项目 | 维护方式 |
 | --- | --- |
 | `main` | 8 GB 稳定版。当前以 `e164219` 的设备、驱动、工具和维护脚本为基线，手动触发云构建。 |
 | `dev` | 板端更新及其他研发。稳定工作流拒绝此分支。上游通过 `upstream/main` 单独追踪。 |
-| `sheng-8g-v112-aks-defaults-20261231` | 原维护分支。以 `2a3fb9c` 为共同起点，整合 AKS 默认参数、只读诊断及温控分支的保护逻辑和工具。 |
+| 原维护分支（已合并删除） | 从 `2a3fb9c` 到 `e164219` 的历史已保留在 `main` 和 `dev`。包含 AKS 默认参数、只读诊断、温控保护和 A/B 恢复工具。 |
 | 温控分支（已删除） | 两笔提交已合入 `d1648bd`，可从该提交追溯实验历史。 |
 | 构建目标 | 8 GB RAM，16 KiB CPU 页，4 KiB GPU 页，NativeMetal。固定配套源码，见 [companion-pins.toml](configs/companion-pins.toml)、`feeds.toml` 和 `unixnu.lock`。 |
 | 已安装系统 | 沿用安装时的原始 Data 种子。默认 `aks-sls=3 aks-keybag=1 aks-data-identity=1`。不重新生成种子，不改身份。 |

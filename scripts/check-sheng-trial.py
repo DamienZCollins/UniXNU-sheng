@@ -49,6 +49,9 @@ for feature, arg in trial.OPTIONS.items():
 for invalid in ('', 'data-reset=1', 'focus-pen adaptive-panel', 'wifi-retention\n', 'install', 'focus-pen\0'):
     reject(trial.menu, base, invalid)
 assert trial.CATALOG[:-1] in (ROOT / 'package/ShengMaintenanceId.c').read_bytes()
+trial.trial_kernel(trial.CATALOG)
+for other in (b'sheng-ota-boot/v1/', b'sheng-ota-floor/v1/0\x00', trial.CATALOG):
+    reject(trial.trial_kernel,trial.CATALOG+other)
 print(f'PASS {len(trial.OPTIONS)} distinct single-feature trial menus, bounded allocation and unchanged maintenance policy')
 
 

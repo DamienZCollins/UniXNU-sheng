@@ -850,6 +850,31 @@ board_objects.append(board_dir / 'Wn8030Firmware.o')
 compile_c(KITS / 'AdspFirmware.c', board_dir / 'AdspFirmware.o', 'bsd/DEVELOPMENT/kern_exec.o.json')
 board_objects.append(board_dir / 'AdspFirmware.o')
 maintenance_commit = os.environ.get('SHENG_MAINTENANCE_COMMIT')
+ota_root = os.environ.get('SHENG_OTA_WORK')
+ota_sources = []
+if ota_root:
+    ota_root = Path(ota_root).resolve(strict=True)
+    require(maintenance_commit and MACOS and PAGE_SIZE == 16384 and BUILD == '26C5035r' and
+            os.environ.get('SHENG_RAM_GB') == '8' and os.environ.get('UNIXNU_QCOM_IRIS_ENABLE_ENCODER') == '0' and
+            ROOT.resolve() == ota_root/'out/sheng/macos-27.3-26C5035r/sheng_macos/tree',
+            'An OTA bootstrap needs its own verified 8 GiB output tree')
+    staged = ota_root/'stage'
+    ota_inputs = json.loads((staged/'sources.json').read_bytes())
+    for source_name_,expected in ota_inputs.items():
+        if source_name_ == 'memory':
+            path = ota_root/'uefi-sheng/Platforms/Xiaomi/shengPkg/Library/MemoryMapLib/MemoryMapLib.c'
+        else:
+            path = staged / source_name_
+        require(path.resolve(strict=True).is_relative_to(ota_root) and
+                hashlib.sha256(path.read_bytes()).hexdigest()==expected, 'Staged OTA source changed')
+        ota_sources.append(path)
+    for stem in ('ShengOtaControl','monocypher','monocypher-ed25519'):
+        source_path = staged/'kernel'/(stem+'.c')
+        require(source_path in ota_sources, 'Missing authenticated OTA source')
+        ota_obj = board_dir / ('ota-'+stem+'.o')
+        compile_c(source_path,ota_obj,'bsd/DEVELOPMENT/kern_exec.o.json',
+                  extra=('-Oz','-I',str(staged/'kernel'),f'-DSHENG_MAINTENANCE_COMMIT="{maintenance_commit}"'))
+        board_objects.append(ota_obj)
 if maintenance_commit:
     require(MACOS and PAGE_SIZE == 16384 and os.environ.get('SHENG_RAM_GB') == '8',
             'The maintenance stamp requires macOS 27.3 with 16K pages and 8 GB')
@@ -1326,6 +1351,7 @@ sources = [ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp', ROOT / 'driv
            ROOT / f'scripts/hid-device-{BUILD}.json', hid_probe]
 if maintenance_commit:
     sources.append(KITS / 'ShengMaintenanceId.c')
+    sources += ota_sources
 if MACOS:
     sources += [KITS / 'ShengSlotObserver.c', KITS / 'ShengSlotObserver.h', KITS / 'BootTime.h']
 sources += [KITS / name for name in ('CpuFreqProbe.cpp', 'CpuFreqSnapshot.h', 'ThermalPolicy.h', 'ThermalProbe.h', 'ThermalProbe.cpp', 'ThermalLevel.h', 'ThermalLevel.cpp', 'GpuPowerProbe.cpp', 'GpuDcvsPolicy.h', 'GpuIfpc.h', 'GpuLlcc.h')]

@@ -1,0 +1,3 @@
+# Add the pinned EFI and FAT parsers for the full checkout or client export.
+-r requirements.txt
+-r ../../scripts/maintenance-requirements.txt

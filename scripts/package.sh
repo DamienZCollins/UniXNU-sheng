@@ -299,7 +299,12 @@ if [ "$OS_ARG" = macos-27 ] && [ "$NO_DEPS" = 0 ] && [ "$SKIP_EXTRACT" = 0 ] && 
 fi
 
 run_unixnu() {
-  if [ -n "$DEFCONFIG_OVERRIDE" ]; then
+  if [ -n "${SHENG_OTA_WORK:-}" ]; then
+    [[ -n "${SHENG_MAINTENANCE_COMMIT:-}" && -z "$DEFCONFIG_OVERRIDE" && "$OS_ARG" == macos-27 &&
+       "$RAM_LABEL" == 8gb && "$INIT_DATA" == 0 && "$SKIP_EXTRACT" == 0 &&
+       "$UEFI_ARG" == "$SHENG_OTA_WORK/uefi-sheng" && "${UNIXNU_OUT:-}" == "$SHENG_OTA_WORK/out" ]] || exit 2
+    python3 -I -B "$DEVICE/scripts/sheng_ota_overlay.py" release "$@"
+  elif [ -n "$DEFCONFIG_OVERRIDE" ]; then
     python3 - "$ROOT" "$DEVICE" "$DEFCONFIG_OVERRIDE" "$@" <<'PY'
 import sys
 from pathlib import Path
@@ -345,6 +350,9 @@ if [ -z "$CONFIG_DIR_NAME" ]; then
   esac
 fi
 WORK_DIR="$ROOT/out/sheng/$OS_PROFILE/$CONFIG_DIR_NAME"
+if [ -n "${SHENG_OTA_WORK:-}" ]; then
+  WORK_DIR="$SHENG_OTA_WORK/out/sheng/$OS_PROFILE/$CONFIG_DIR_NAME"
+fi
 if [ -f "$WORK_DIR/boot/boot.img" ]; then
   cp -f "$WORK_DIR/boot/boot.img" "$WORK_DIR/boot/boot-${PRIMARY_RAM_GB}gb.img"
   for RAM_GB in "${RAM_TARGETS[@]:1}"; do

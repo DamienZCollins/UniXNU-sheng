@@ -289,8 +289,8 @@ class Checks(unittest.TestCase):
                     boot.verify(path)
             with self.assertRaises(ValueError):
                 boot.fetch_seed(path)
-            with patch.dict(os.environ, {'GITHUB_REPOSITORY': boot.FORK, 'GITHUB_REF': 'refs/heads/main'}):
-                with self.assertRaises(ValueError):
+            with patch.dict(os.environ, {'SHENG_SEED_URL': 'https://example.invalid/unused'}):
+                with self.assertRaisesRegex(ValueError, 'local archive'):
                     boot.fetch_seed(None)
 
 

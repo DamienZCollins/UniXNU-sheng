@@ -45,7 +45,7 @@ def check_tree(device, core, metal, uefi):
     for path in (device,core,metal,uefi):
         require(git(path,'status','--porcelain','--untracked-files=no','--ignore-submodules=untracked')==b'',
                 f'{path.name}: changed tracked input')
-    clean_sources(device, ['scripts','package','hal','patches','configs','dts'])
+    clean_sources(device, ['scripts','package','hal','patches','configs','dts','ota','tools/sheng-ota'])
     clean_sources(core, ['scripts','profiles','patches'])
     clean_sources(metal,['objc','cpp','rust','manifests','tools'])
     clean_sources(uefi,['Platforms/Xiaomi/shengPkg','Silicon/Silicium/SiliciumPkg/Library'])

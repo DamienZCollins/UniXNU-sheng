@@ -188,9 +188,14 @@ def manifest(path):
          and obj['files'][boot.DATA] == boot.SEED_SHA, 'Conflicting source build or installation identity')
     if obj['schema'] == 2:
         features = obj.get('features')
-        need(isinstance(features, dict) and set(features) == {'encoder', 'installed'}
+        need(isinstance(features, dict) and set(features) in (
+                 {'encoder', 'installed'}, {'encoder', 'installed', 'ota_transport_sha256'})
              and type(features['encoder']) is bool and valid_digests(features['installed'], boot.INSTALLED),
              'Invalid maintenance features')
+        if 'ota_transport_sha256' in features:
+            value=features['ota_transport_sha256']
+            need(not features['encoder'] and type(value) is str and DIGEST.fullmatch(value) and value!='0'*64,
+                 'Invalid fixed firmware binding')
     return obj
 
 
