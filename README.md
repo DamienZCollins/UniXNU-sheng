@@ -1,14 +1,14 @@
 # UniXNU-sheng · Xiaomi Pad 6S Pro 12.4
 
-[简体中文](README.zh-CN.md) · [Upstream](https://github.com/UniXNU/UniXNU-sheng) · [Validation](reports/sheng-8gb-maintenance-validation.md) · [Change log](CHANGELOG.md)
+[Simplified Chinese](README.zh-CN.md) · [Upstream](https://github.com/UniXNU/UniXNU-sheng) · [Validation](reports/sheng-8gb-maintenance-validation.md) · [Changelog](CHANGELOG.md)
 
-**已停止维护。** 本仓库保留小米平板 6S Pro 8+256 的 macOS 适配源码和测试记录。没有通用刷机包。安卓和双系统用户请勿使用本仓库的单系统分区工具。
+**Maintenance ended on 1 January 2027.** For ongoing device support, follow [UniXNU-sheng](https://github.com/UniXNU/UniXNU-sheng).
 
-This fork preserves the work for an existing macOS installation on the **8 GB / 256 GB** Xiaomi Pad 6S Pro (`sheng`, Snapdragon 8 Gen 2). It targets macOS 27.3 build `26C5035r` with 16 KiB CPU pages and NativeMetal. **Active development ended on 1 January 2027.** For current device support, follow [UniXNU-sheng](https://github.com/UniXNU/UniXNU-sheng).
+This fork preserves the source code, tools and test results for an existing macOS installation on the **8 GB / 256 GB Xiaomi Pad 6S Pro** (`sheng`, Snapdragon 8 Gen 2). It targets macOS 27.3 build `26C5035r` with 16 KiB CPU pages and NativeMetal.
 
-> **Storage warning**
+> **Do not use the partitioning tools on Android or dual-boot devices.**
 >
-> The maintenance image expects macOS in `userdata` and the original installation seed. Writing a single-system root image there erases Android data. This repository offers no fresh installer, dual-boot image or public update feed.
+> The maintenance image expects macOS in `userdata` and requires the original installation seed. Writing the single-system root image to `userdata` erases Android data. This repository provides no general-purpose installer, dual-boot image or public update feed.
 
 ## Fixes submitted upstream
 
